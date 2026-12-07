@@ -109,7 +109,7 @@ impl GeminiClient {
             output_dimensionality: self.dimensions,
         };
 
-        self.send_embed(&body).await
+        self.send_embed(&body, false).await
     }
 
     /// Generates an embedding for a text, image, or multimodal search query.
@@ -162,10 +162,14 @@ impl GeminiClient {
             output_dimensionality: self.dimensions,
         };
 
-        self.send_embed(&body).await
+        self.send_embed(&body, true).await
     }
 
-    async fn send_embed(&self, body: &EmbedContentRequest<'_>) -> Result<EmbedResult> {
+    async fn send_embed(
+        &self,
+        body: &EmbedContentRequest<'_>,
+        retry_short_429: bool,
+    ) -> Result<EmbedResult> {
         let url = format!("{}/models/{}:embedContent", self.base_url, self.model);
 
         for attempt in 0..MAX_ATTEMPTS {
@@ -179,17 +183,22 @@ impl GeminiClient {
             let resp = match self.http.post(&url).headers(headers).json(body).send().await {
                 Ok(r) => r,
                 Err(err) => {
-                    if attempt + 1 < MAX_ATTEMPTS && (err.is_timeout() || err.is_connect() || err.is_request()) {
+                    if attempt + 1 < MAX_ATTEMPTS
+                        && (err.is_timeout() || err.is_connect() || err.is_request())
+                    {
                         tokio::time::sleep(backoff_delay(attempt, None)).await;
                         continue;
                     }
                     let scrubbed = scrub_secret(&err.to_string(), &self.api_key);
-                    return Err(GemseekError::Runtime(format!("HTTP request failed: {scrubbed}")));
+                    return Err(GemseekError::Runtime(format!(
+                        "HTTP request failed: {scrubbed}"
+                    )));
                 }
             };
 
             let status = resp.status().as_u16();
-            let retry_after = parse_retry_after(resp.headers());
+            let resp_headers = resp.headers().clone();
+            let retry_after = parse_retry_after(&resp_headers);
 
             if resp.status().is_success() {
                 let parsed: EmbedContentResponse = resp.json().await?;
@@ -211,6 +220,29 @@ impl GeminiClient {
             }
 
             let raw_body = resp.text().await.unwrap_or_default();
+
+            if status == 429 {
+                let parsed = crate::rate_limit::classify_quota_error(
+                    &resp_headers,
+                    &raw_body,
+                    &self.api_key,
+                );
+                if retry_short_429
+                    && parsed.kind != crate::types::QuotaKind::Rpd
+                    && parsed.retry_after_secs <= 15
+                    && attempt < 2
+                {
+                    tokio::time::sleep(Duration::from_secs(parsed.retry_after_secs)).await;
+                    continue;
+                }
+                return Err(GemseekError::RateLimited {
+                    kind: parsed.kind,
+                    retry_after_secs: parsed.retry_after_secs,
+                    resume_at_unix: parsed.resume_at_unix,
+                    message: parsed.message,
+                });
+            }
+
             let api_message = extract_error_message(&raw_body, &self.api_key);
 
             if is_retryable_status(status) && attempt + 1 < MAX_ATTEMPTS {
@@ -270,7 +302,7 @@ pub fn l2_normalize(values: &mut [f32]) {
 }
 
 fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 429 | 500 | 502 | 503 | 504)
+    matches!(status, 500 | 502 | 503 | 504)
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {

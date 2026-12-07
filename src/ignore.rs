@@ -185,6 +185,9 @@ fn db_exclusion_set(active_db_path: Option<&Path>) -> HashSet<PathBuf> {
     };
 
     let canonical_base = canonicalize_maybe_missing(db_path);
+    let log_path = crate::config::daemon_log_path(db_path);
+    let pid_path = crate::config::daemon_pid_path(db_path);
+    let log_rot = append_suffix(&log_path, ".1");
     for candidate in [
         Some(db_path.to_path_buf()),
         canonical_base.clone(),
@@ -192,6 +195,12 @@ fn db_exclusion_set(active_db_path: Option<&Path>) -> HashSet<PathBuf> {
         Some(append_suffix(db_path, "-shm")),
         canonical_base.as_ref().map(|p| append_suffix(p, "-wal")),
         canonical_base.as_ref().map(|p| append_suffix(p, "-shm")),
+        Some(log_path.clone()),
+        canonicalize_maybe_missing(&log_path),
+        Some(log_rot.clone()),
+        canonicalize_maybe_missing(&log_rot),
+        Some(pid_path.clone()),
+        canonicalize_maybe_missing(&pid_path),
     ]
     .into_iter()
     .flatten()

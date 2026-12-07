@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,7 +8,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::config::{DEFAULT_DIMENSIONS, DEFAULT_MODEL, normalize_model_name, validate_dimensions};
 use crate::error::{GemseekError, Result};
 use crate::ignore::DiscoveredFile;
-use crate::types::{ChunkDraft, FileKind, KeySource, RootStatus, StatusReport};
+use crate::rate_limit::pacific_date_string;
+use crate::types::{ChunkDraft, FileKind, KeySource, RootStatus, StatusReport, WatchRootConfig};
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -65,6 +66,30 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
 CREATE TRIGGER IF NOT EXISTS chunks_after_delete AFTER DELETE ON chunks BEGIN
     DELETE FROM chunks_fts WHERE rowid = OLD.id;
 END;
+
+CREATE TABLE IF NOT EXISTS pending_embeddings (
+    chunk_hash TEXT PRIMARY KEY,
+    embedding  BLOB NOT NULL,
+    tokens     INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS watch_roots (
+    path            TEXT PRIMARY KEY,
+    pdf_pages       INTEGER NOT NULL DEFAULT 1,
+    kinds_json      TEXT NOT NULL,
+    max_file_bytes  INTEGER NOT NULL,
+    no_ignore       INTEGER NOT NULL DEFAULT 0,
+    hidden          INTEGER NOT NULL DEFAULT 0,
+    include_secrets INTEGER NOT NULL DEFAULT 0,
+    prune           INTEGER NOT NULL DEFAULT 1,
+    added_at        INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS daemon_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 "#;
 
 /// Existing file metadata row used for incremental change detection.
@@ -261,7 +286,18 @@ impl Db {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(exists.is_some())
+        if exists.is_some() {
+            return Ok(true);
+        }
+        let pending_exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM pending_embeddings WHERE chunk_hash = ?1 LIMIT 1",
+                params![chunk_hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(pending_exists.is_some())
     }
 
     pub fn find_embedding_by_hash(&self, chunk_hash: &str) -> Result<Option<Vec<f32>>> {
@@ -273,7 +309,43 @@ impl Db {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(blob.and_then(|b| blob_to_f32_vec(&b, self.dimensions)))
+        if let Some(vec) = blob.and_then(|b| blob_to_f32_vec(&b, self.dimensions)) {
+            return Ok(Some(vec));
+        }
+        let pending_blob: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT embedding FROM pending_embeddings WHERE chunk_hash = ?1 LIMIT 1",
+                params![chunk_hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(pending_blob.and_then(|b| blob_to_f32_vec(&b, self.dimensions)))
+    }
+
+    /// Saves a single completed chunk embedding so partial progress survives rate limits or restarts.
+    pub fn save_pending_embedding(
+        &self,
+        chunk_hash: &str,
+        vec: &[f32],
+        tokens: u64,
+    ) -> Result<()> {
+        let blob = f32_slice_to_blob(vec);
+        self.conn.execute(
+            "INSERT OR REPLACE INTO pending_embeddings(chunk_hash, embedding, tokens, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![chunk_hash, blob, tokens as i64, unix_now_secs()],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_embedding_count(&self) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pending_embeddings",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
     }
 
     /// Inserts or replaces a file and all of its chunks + FTS5 entries atomically.
@@ -343,6 +415,9 @@ impl Db {
             let mut insert_fts = tx.prepare(
                 "INSERT INTO chunks_fts(rowid, rel_path, content) VALUES (?1, ?2, ?3)",
             )?;
+            let mut del_pending = tx.prepare(
+                "DELETE FROM pending_embeddings WHERE chunk_hash = ?1",
+            )?;
 
             for (draft, vec) in chunks {
                 let blob = f32_slice_to_blob(vec);
@@ -360,6 +435,7 @@ impl Db {
                 ])?;
                 let chunk_id = tx.last_insert_rowid();
                 insert_fts.execute(params![chunk_id, file.rel_path, draft.fts_content])?;
+                del_pending.execute(params![draft.chunk_hash])?;
             }
         }
 
@@ -388,6 +464,162 @@ impl Db {
             "total_tokens",
             &(current.saturating_add(tokens)).to_string(),
         )
+    }
+
+    pub fn get_daily_calls(&self, pt_date: &str) -> Result<usize> {
+        let stored_date = read_meta(&self.conn, "daily_calls_date")?.unwrap_or_default();
+        if stored_date != pt_date {
+            return Ok(0);
+        }
+        let count = read_meta(&self.conn, "daily_calls_count")?
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        Ok(count)
+    }
+
+    pub fn increment_daily_calls(&mut self, pt_date: &str, delta: usize) -> Result<usize> {
+        if delta == 0 {
+            return self.get_daily_calls(pt_date);
+        }
+        let tx = self.conn.transaction()?;
+        let stored_date = read_meta(&tx, "daily_calls_date")?.unwrap_or_default();
+        let current = if stored_date == pt_date {
+            read_meta(&tx, "daily_calls_count")?
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let next = current.saturating_add(delta);
+        set_meta(&tx, "daily_calls_date", pt_date)?;
+        set_meta(&tx, "daily_calls_count", &next.to_string())?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    pub fn upsert_watch_root(&self, cfg: &WatchRootConfig) -> Result<()> {
+        let kinds_json = serde_json::to_string(&cfg.kinds)?;
+        self.conn.execute(
+            "INSERT INTO watch_roots(path, pdf_pages, kinds_json, max_file_bytes, no_ignore, hidden, include_secrets, prune, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(path) DO UPDATE SET
+               pdf_pages = excluded.pdf_pages,
+               kinds_json = excluded.kinds_json,
+               max_file_bytes = excluded.max_file_bytes,
+               no_ignore = excluded.no_ignore,
+               hidden = excluded.hidden,
+               include_secrets = excluded.include_secrets,
+               prune = excluded.prune",
+            params![
+                cfg.path,
+                cfg.pdf_pages as i64,
+                kinds_json,
+                cfg.max_file_bytes as i64,
+                i64::from(cfg.no_ignore),
+                i64::from(cfg.hidden),
+                i64::from(cfg.include_secrets),
+                i64::from(cfg.prune),
+                cfg.added_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_watch_roots(&self) -> Result<Vec<WatchRootConfig>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path, pdf_pages, kinds_json, max_file_bytes, no_ignore, hidden, include_secrets, prune, added_at
+             FROM watch_roots
+             ORDER BY added_at ASC, path ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let kinds_json: String = r.get(2)?;
+            let kinds: Vec<FileKind> =
+                serde_json::from_str(&kinds_json).unwrap_or_else(|_| FileKind::ALL.to_vec());
+            Ok(WatchRootConfig {
+                path: r.get(0)?,
+                pdf_pages: r.get::<_, i64>(1)?.max(1) as usize,
+                kinds,
+                max_file_bytes: r.get::<_, i64>(3)?.max(1) as u64,
+                no_ignore: r.get::<_, i64>(4)? != 0,
+                hidden: r.get::<_, i64>(5)? != 0,
+                include_secrets: r.get::<_, i64>(6)? != 0,
+                prune: r.get::<_, i64>(7)? != 0,
+                added_at: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn remove_watch_roots(&mut self, paths: &[PathBuf], all: bool) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let removed = if all {
+            tx.execute("DELETE FROM watch_roots", [])?
+        } else {
+            let mut total = 0usize;
+            for p in paths {
+                let resolved = normalize_user_path(p);
+                let escaped = escape_like_prefix(&resolved);
+                let sep_pattern = format!("{escaped}/%");
+                total += tx.execute(
+                    "DELETE FROM watch_roots WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
+                    params![resolved, sep_pattern],
+                )?;
+            }
+            total
+        };
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    pub fn set_daemon_state(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO daemon_state(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_daemon_states(&mut self, pairs: &[(&str, &str)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO daemon_state(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?;
+            for (k, v) in pairs {
+                stmt.execute(params![k, v])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_daemon_state(&self, key: &str) -> Result<Option<String>> {
+        let val = self
+            .conn
+            .query_row(
+                "SELECT value FROM daemon_state WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn get_all_daemon_state(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self.conn.prepare("SELECT key, value FROM daemon_state")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (k, v) = row?;
+            map.insert(k, v);
+        }
+        Ok(map)
     }
 
     /// Removes files under `root_path` that were not observed in `seen_paths`.
@@ -427,6 +659,7 @@ impl Db {
                 .max(0) as usize;
             tx.execute("DELETE FROM files", [])?;
             tx.execute("DELETE FROM roots", [])?;
+            tx.execute("DELETE FROM pending_embeddings", [])?;
             set_meta(&tx, "total_tokens", "0")?;
             count
         } else {
@@ -522,12 +755,24 @@ impl Db {
             }
         }
 
+        let pending_cached_chunks = self.pending_embedding_count()?;
+        let pt_today = pacific_date_string(unix_now_secs());
+        let daily_calls_count = self.get_daily_calls(&pt_today)?;
+        let watched_roots: usize = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM watch_roots", [], |r| r.get::<_, i64>(0))?
+            .max(0) as usize;
+
         Ok(StatusReport {
             db_path: self.path.to_string_lossy().to_string(),
             db_size_bytes,
             model: self.model.clone(),
             dimensions: self.dimensions,
             total_tokens,
+            pending_cached_chunks,
+            daily_calls_date: pt_today,
+            daily_calls_count,
+            watched_roots,
             roots,
             files_by_kind,
             chunks_by_kind,
@@ -560,6 +805,10 @@ pub fn status_report_or_empty(
             model,
             dimensions,
             total_tokens: 0,
+            pending_cached_chunks: 0,
+            daily_calls_date: pacific_date_string(unix_now_secs()),
+            daily_calls_count: 0,
+            watched_roots: 0,
             roots: Vec::new(),
             files_by_kind: BTreeMap::new(),
             chunks_by_kind: BTreeMap::new(),
@@ -759,5 +1008,58 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM chunks_fts", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fts_after, 0);
+    }
+
+    #[test]
+    fn pending_embeddings_daily_calls_and_watch_roots_roundtrip() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("idx.db");
+        let mut db = Db::open(&db_path, Some("gemini-embedding-2"), Some(128)).unwrap();
+
+        let mut vec = vec![0.0f32; 128];
+        vec[3] = 1.0;
+        db.save_pending_embedding("pending_h1", &vec, 42).unwrap();
+        assert!(db.has_chunk_hash("pending_h1").unwrap());
+        assert_eq!(db.pending_embedding_count().unwrap(), 1);
+        let loaded = db.find_embedding_by_hash("pending_h1").unwrap().unwrap();
+        assert!((loaded[3] - 1.0).abs() < 1e-6);
+
+        let fpath = dir.path().join("big.txt");
+        let file = sample_file(&fpath, "big.txt", &dir.path().to_string_lossy());
+        let chunk = sample_chunk("pending_h1", "part of big file");
+        db.upsert_file_chunks(&file, "filehash_big", &[(chunk, vec)])
+            .unwrap();
+        assert_eq!(db.pending_embedding_count().unwrap(), 0);
+
+        // Daily call tracking & rollover
+        assert_eq!(db.get_daily_calls("2026-12-07").unwrap(), 0);
+        assert_eq!(db.increment_daily_calls("2026-12-07", 5).unwrap(), 5);
+        assert_eq!(db.increment_daily_calls("2026-12-07", 3).unwrap(), 8);
+        assert_eq!(db.get_daily_calls("2026-12-08").unwrap(), 0);
+        assert_eq!(db.increment_daily_calls("2026-12-08", 2).unwrap(), 2);
+
+        // Watch roots + daemon state
+        let watch = WatchRootConfig {
+            path: dir.path().to_string_lossy().to_string(),
+            pdf_pages: 4,
+            kinds: vec![FileKind::Pdf, FileKind::Text],
+            max_file_bytes: 1024 * 1024,
+            no_ignore: false,
+            hidden: false,
+            include_secrets: false,
+            prune: true,
+            added_at: 100,
+        };
+        db.upsert_watch_root(&watch).unwrap();
+        assert_eq!(db.list_watch_roots().unwrap().len(), 1);
+        assert_eq!(db.list_watch_roots().unwrap()[0].pdf_pages, 4);
+
+        db.set_daemon_states(&[("state", "idle"), ("rpm_limit", "90")])
+            .unwrap();
+        let st = db.get_all_daemon_state().unwrap();
+        assert_eq!(st.get("state").map(String::as_str), Some("idle"));
+
+        assert_eq!(db.remove_watch_roots(&[dir.path().to_path_buf()], false).unwrap(), 1);
+        assert!(db.list_watch_roots().unwrap().is_empty());
     }
 }

@@ -15,6 +15,13 @@ pub const DEFAULT_PDF_PAGES_PER_CHUNK: usize = 1;
 pub const MAX_PDF_PAGES_PER_CHUNK: usize = 6;
 pub const DEFAULT_CONCURRENCY: usize = 4;
 
+/// Default pacing caps tuned below Google AI Studio Free Tier limits (100 RPM, 30K TPM, 1K RPD),
+/// reserving 50 requests/day for interactive `gemseek search`.
+pub const DEFAULT_RPM_LIMIT: usize = 90;
+pub const DEFAULT_TPM_LIMIT: u64 = 27_000;
+pub const DEFAULT_RPD_LIMIT: usize = 950;
+pub const DEFAULT_DAEMON_INTERVAL_SECS: u64 = 60;
+
 /// Approximate paid-tier USD cost per 1M tokens for cost estimation (`--dry-run`).
 /// Text rate for gemini-embedding-2: $0.20 / 1M tokens.
 pub const GEMINI_2_TEXT_USD_PER_M: f64 = 0.20;
@@ -63,6 +70,33 @@ pub fn default_config_path() -> PathBuf {
     dirs::config_dir()
         .map(|d| d.join("gemseek").join("config.json"))
         .unwrap_or_else(|| PathBuf::from(".gemseek").join("config.json"))
+}
+
+/// Returns the daemon log path associated with a given index database path.
+pub fn daemon_log_path(db_path: &Path) -> PathBuf {
+    daemon_sidecar_path(db_path, "log")
+}
+
+/// Returns the daemon PID file path associated with a given index database path.
+pub fn daemon_pid_path(db_path: &Path) -> PathBuf {
+    daemon_sidecar_path(db_path, "pid")
+}
+
+fn daemon_sidecar_path(db_path: &Path, ext: &str) -> PathBuf {
+    let parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if db_path.file_name() == Some(std::ffi::OsStr::new("index.db")) {
+        parent.join(format!("daemon.{ext}"))
+    } else {
+        let stem = db_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("gemseek");
+        parent.join(format!("{stem}.daemon.{ext}"))
+    }
 }
 
 /// Resolves the Gemini API key in priority order: `--api-key` -> `GEMINI_API_KEY` -> `config.json`.

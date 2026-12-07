@@ -1,16 +1,24 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use futures::stream::{self, StreamExt};
+use futures::stream::{FuturesUnordered, StreamExt};
 
 use crate::chunker::{ChunkOutcome, SkipReason, chunk_file};
 use crate::config::estimate_chunk_cost_usd;
 use crate::db::Db;
-use crate::error::Result;
-use crate::gemini::GeminiClient;
+use crate::error::{GemseekError, Result};
+use crate::gemini::{EmbedResult, GeminiClient};
 use crate::ignore::{DiscoveredFile, WalkOptions, walk_root};
-use crate::types::{ChunkDraft, DryRunReport, FileIssue, IndexStats};
+use crate::rate_limit::{
+    AcquireResult, RateLimitConfig, RateLimiter, pacific_date_string, sleep_until_unix,
+    unix_now_secs,
+};
+use crate::types::{ChunkDraft, DryRunReport, FileIssue, IndexStats, QuotaKind, QuotaPauseInfo};
+
+const MAX_FOREGROUND_429_RETRIES: usize = 30;
 
 /// Options controlling live indexing and dry-run estimation.
 #[derive(Debug, Clone)]
@@ -20,20 +28,37 @@ pub struct IndexOptions {
     pub concurrency: usize,
     pub prune: bool,
     pub force: bool,
+    pub rate_limit: RateLimitConfig,
+    pub wait_for_daily_quota: bool,
 }
 
-/// Progress notifications emitted during indexing so CLI or GUI layers can render progress.
+/// Progress notifications emitted during indexing so CLI or daemon layers can render progress.
 #[derive(Debug, Clone)]
 pub enum ProgressEvent {
     Scanning,
     Scanned {
         total_files: usize,
     },
+    FileStarted {
+        rel_path: String,
+        total_chunks: usize,
+        cached_chunks: usize,
+    },
+    ChunkProcessed {
+        rel_path: String,
+        completed: usize,
+        total: usize,
+        cached: bool,
+    },
     FileProcessed {
         rel_path: String,
         embedded_chunks: usize,
         reused_chunks: usize,
     },
+    RateLimited {
+        pause: QuotaPauseInfo,
+    },
+    Resumed,
     Pruned {
         count: usize,
     },
@@ -43,6 +68,18 @@ struct RootWalkSummary {
     root_path: String,
     root_is_dir: bool,
     files: Vec<DiscoveredFile>,
+}
+
+struct PendingChunk {
+    chunk_idx: usize,
+    retries_429: usize,
+}
+
+struct InFlightChunkResult {
+    chunk_idx: usize,
+    retries_429: usize,
+    permit_id: u64,
+    outcome: Result<EmbedResult>,
 }
 
 /// Estimates chunk counts, token counts, and approximate API cost without making network calls.
@@ -58,7 +95,9 @@ pub fn dry_run_index(db: &Db, paths: &[PathBuf], opts: &IndexOptions) -> Result<
         let walked = walk_root(path, &opts.walk)?;
         report.scanned += walked.scanned;
         report.skipped_secret += walked.skipped_secret;
-        report.skipped_secret_paths.extend(walked.skipped_secret_paths);
+        report
+            .skipped_secret_paths
+            .extend(walked.skipped_secret_paths);
         report.skipped_unsupported += walked.skipped_unsupported;
         report.skipped_too_large += walked.skipped_too_large;
         report.skipped_error += walked.skipped_error;
@@ -165,12 +204,34 @@ pub fn dry_run_index(db: &Db, paths: &[PathBuf], opts: &IndexOptions) -> Result<
     Ok(report)
 }
 
-/// Runs incremental indexing across all `paths`, reusing unchanged/moved chunk embeddings.
+/// Runs incremental, resumable indexing across `paths` using a local sliding-window rate limiter.
 pub async fn run_index<F>(
     db: &mut Db,
     client: &GeminiClient,
     paths: &[PathBuf],
     opts: &IndexOptions,
+    on_progress: F,
+) -> Result<IndexStats>
+where
+    F: FnMut(ProgressEvent),
+{
+    let pt_date = pacific_date_string(unix_now_secs());
+    let daily_count = db.get_daily_calls(&pt_date)?;
+    let limiter = Arc::new(RateLimiter::new(opts.rate_limit, pt_date, daily_count));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    run_index_with_control(db, client, paths, opts, limiter, stop_flag, false, on_progress).await
+}
+
+/// Runs incremental, resumable indexing with a shared `RateLimiter` and external stop control.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_index_with_control<F>(
+    db: &mut Db,
+    client: &GeminiClient,
+    paths: &[PathBuf],
+    opts: &IndexOptions,
+    limiter: Arc<RateLimiter>,
+    stop_flag: Arc<AtomicBool>,
+    check_db_stop: bool,
     mut on_progress: F,
 ) -> Result<IndexStats>
 where
@@ -183,6 +244,10 @@ where
     let mut total_files = 0usize;
 
     for path in paths {
+        if check_stop(&stop_flag, check_db_stop, db) {
+            stats.interrupted = true;
+            return Ok(stats);
+        }
         let walked = walk_root(path, &opts.walk)?;
         stats.scanned += walked.scanned;
         stats.skipped_secret += walked.skipped_secret;
@@ -214,6 +279,11 @@ where
             .or_default();
 
         for file in &summary.files {
+            if check_stop(&stop_flag, check_db_stop, db) {
+                stats.interrupted = true;
+                return Ok(stats);
+            }
+
             let abs_str = file.abs_path.to_string_lossy().to_string();
             let existing = db.get_file_record(&abs_str)?;
 
@@ -306,10 +376,12 @@ where
                 });
             }
 
-            let mut missing_map: HashMap<String, &ChunkDraft> = HashMap::new();
+            let total_chunks_in_file = chunks.len();
+            let mut missing_hashes = HashSet::new();
+            let mut queue = VecDeque::new();
             let mut reused_chunks = 0usize;
 
-            for chunk in &chunks {
+            for (idx, chunk) in chunks.iter().enumerate() {
                 if session_vectors.contains_key(&chunk.chunk_hash) {
                     reused_chunks += 1;
                     continue;
@@ -319,58 +391,189 @@ where
                     reused_chunks += 1;
                     continue;
                 }
-                if missing_map.contains_key(&chunk.chunk_hash) {
-                    reused_chunks += 1;
+                if missing_hashes.insert(chunk.chunk_hash.clone()) {
+                    queue.push_back(PendingChunk {
+                        chunk_idx: idx,
+                        retries_429: 0,
+                    });
                 } else {
-                    missing_map.insert(chunk.chunk_hash.clone(), chunk);
+                    reused_chunks += 1;
                 }
             }
+
+            on_progress(ProgressEvent::FileStarted {
+                rel_path: file.rel_path.clone(),
+                total_chunks: total_chunks_in_file,
+                cached_chunks: reused_chunks,
+            });
 
             let concurrency = opts.concurrency.max(1);
-            let rel_path = file.rel_path.clone();
-            let kind = file.kind;
-            let missing_items: Vec<(String, &ChunkDraft)> = missing_map.into_iter().collect();
-
-            let mut embed_results = stream::iter(missing_items.into_iter().map(|(hash, draft)| {
-                let rel = rel_path.clone();
-                async move {
-                    let res = client.embed_document(kind, &rel, &draft.payload).await;
-                    (hash, res)
-                }
-            }))
-            .buffer_unordered(concurrency);
-
+            let mut completed_in_file = reused_chunks;
             let mut file_failed = false;
-            let mut file_api_calls = 0usize;
-            let mut file_tokens = 0u64;
+            let mut file_embedded_unique = 0usize;
+            let mut in_flight = FuturesUnordered::new();
 
-            while let Some((hash, res)) = embed_results.next().await {
-                match res {
-                    Ok(embedded) => {
-                        file_api_calls += 1;
-                        file_tokens += embedded.prompt_tokens;
-                        session_vectors.insert(hash, embedded.values);
+            while !queue.is_empty() || !in_flight.is_empty() {
+                while in_flight.len() < concurrency && !queue.is_empty() {
+                    if check_stop(&stop_flag, check_db_stop, db) {
+                        drain_in_flight(&mut in_flight, &chunks, db, &limiter, &mut session_vectors, &mut stats)
+                            .await?;
+                        stats.interrupted = true;
+                        return Ok(stats);
                     }
-                    Err(e) => {
-                        if !file_failed {
-                            stats.errors.push(FileIssue {
-                                path: abs_str.clone(),
-                                reason: e.to_string(),
+
+                    let est_tokens = chunks[queue[0].chunk_idx].estimated_tokens;
+                    match limiter.acquire(est_tokens).await {
+                        AcquireResult::Granted(permit_id) => {
+                            let pending = queue.pop_front().expect("non-empty queue");
+                            let chunk = &chunks[pending.chunk_idx];
+                            let kind = file.kind;
+                            let rel = file.rel_path.as_str();
+                            let idx = pending.chunk_idx;
+                            let retries = pending.retries_429;
+                            in_flight.push(async move {
+                                let outcome = client.embed_document(kind, rel, &chunk.payload).await;
+                                InFlightChunkResult {
+                                    chunk_idx: idx,
+                                    retries_429: retries,
+                                    permit_id,
+                                    outcome,
+                                }
                             });
                         }
-                        file_failed = true;
+                        AcquireResult::Wait(pause) => {
+                            // Let one completed in-flight request flush immediately before sleeping.
+                            if let Some(res) = in_flight.next().await {
+                                match handle_completed_chunk(
+                                    res,
+                                    &chunks,
+                                    &file.rel_path,
+                                    total_chunks_in_file,
+                                    &mut completed_in_file,
+                                    &mut file_embedded_unique,
+                                    &mut queue,
+                                    db,
+                                    &limiter,
+                                    &mut session_vectors,
+                                    &mut stats,
+                                    opts.wait_for_daily_quota,
+                                    &mut on_progress,
+                                )
+                                .await?
+                                {
+                                    ChunkStepOutcome::Continue => {}
+                                    ChunkStepOutcome::DailyQuotaStop(rpd_pause) => {
+                                        drain_in_flight(
+                                            &mut in_flight,
+                                            &chunks,
+                                            db,
+                                            &limiter,
+                                            &mut session_vectors,
+                                            &mut stats,
+                                        )
+                                        .await?;
+                                        stats.paused_for_quota = Some(rpd_pause);
+                                        return Ok(stats);
+                                    }
+                                    ChunkStepOutcome::FileFailed(reason) => {
+                                        stats.errors.push(FileIssue {
+                                            path: abs_str.clone(),
+                                            reason,
+                                        });
+                                        file_failed = true;
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+
+                            if pause.kind == QuotaKind::Rpd && !opts.wait_for_daily_quota {
+                                stats.paused_for_quota = Some(pause);
+                                return Ok(stats);
+                            }
+
+                            on_progress(ProgressEvent::RateLimited {
+                                pause: pause.clone(),
+                            });
+                            let interrupted = sleep_until_unix(pause.resume_at_unix, || {
+                                check_stop(&stop_flag, check_db_stop, db)
+                            })
+                            .await;
+                            if interrupted {
+                                stats.interrupted = true;
+                                return Ok(stats);
+                            }
+                            on_progress(ProgressEvent::Resumed);
+                        }
+                    }
+                }
+
+                if file_failed {
+                    break;
+                }
+
+                if let Some(res) = in_flight.next().await {
+                    match handle_completed_chunk(
+                        res,
+                        &chunks,
+                        &file.rel_path,
+                        total_chunks_in_file,
+                        &mut completed_in_file,
+                        &mut file_embedded_unique,
+                        &mut queue,
+                        db,
+                        &limiter,
+                        &mut session_vectors,
+                        &mut stats,
+                        opts.wait_for_daily_quota,
+                        &mut on_progress,
+                    )
+                    .await?
+                    {
+                        ChunkStepOutcome::Continue => {}
+                        ChunkStepOutcome::DailyQuotaStop(rpd_pause) => {
+                            drain_in_flight(
+                                &mut in_flight,
+                                &chunks,
+                                db,
+                                &limiter,
+                                &mut session_vectors,
+                                &mut stats,
+                            )
+                            .await?;
+                            stats.paused_for_quota = Some(rpd_pause);
+                            return Ok(stats);
+                        }
+                        ChunkStepOutcome::FileFailed(reason) => {
+                            stats.errors.push(FileIssue {
+                                path: abs_str.clone(),
+                                reason,
+                            });
+                            file_failed = true;
+                            break;
+                        }
                     }
                 }
             }
-            drop(embed_results);
 
             if file_failed {
+                drain_in_flight(
+                    &mut in_flight,
+                    &chunks,
+                    db,
+                    &limiter,
+                    &mut session_vectors,
+                    &mut stats,
+                )
+                .await?;
+                drop(in_flight);
                 stats.skipped_error += 1;
                 if existing.is_some() {
                     seen_paths.insert(abs_str);
                 }
                 continue;
             }
+            drop(in_flight);
 
             let mut pairs = Vec::with_capacity(chunks.len());
             for chunk in chunks {
@@ -378,7 +581,7 @@ where
                     .get(&chunk.chunk_hash)
                     .cloned()
                     .ok_or_else(|| {
-                        crate::error::GemseekError::Runtime(format!(
+                        GemseekError::Runtime(format!(
                             "missing embedding vector for chunk `{}`",
                             chunk.chunk_hash
                         ))
@@ -386,28 +589,23 @@ where
                 pairs.push((chunk, vec));
             }
 
-            let total_chunks_in_file = pairs.len();
             db.upsert_file_chunks(file, &content_hash, &pairs)?;
-            db.add_tokens(file_tokens)?;
             seen_paths.insert(abs_str);
 
-            let embedded_chunks = total_chunks_in_file.saturating_sub(reused_chunks);
             stats.indexed += 1;
             stats.chunks_total += total_chunks_in_file;
-            stats.chunks_embedded += embedded_chunks;
+            stats.chunks_embedded += file_embedded_unique;
             stats.chunks_reused += reused_chunks;
-            stats.api_calls += file_api_calls;
-            stats.tokens_used += file_tokens;
 
             on_progress(ProgressEvent::FileProcessed {
                 rel_path: file.rel_path.clone(),
-                embedded_chunks,
+                embedded_chunks: file_embedded_unique,
                 reused_chunks,
             });
         }
     }
 
-    // Prune after all roots finish indexing so moved/renamed files reuse existing embeddings first.
+    // Prune only after all roots complete uninterrupted so moved/renamed files reuse existing vectors first.
     for summary in &root_summaries {
         db.record_root(&summary.root_path)?;
         if opts.prune && summary.root_is_dir {
@@ -422,6 +620,160 @@ where
     }
 
     Ok(stats)
+}
+
+enum ChunkStepOutcome {
+    Continue,
+    DailyQuotaStop(QuotaPauseInfo),
+    FileFailed(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_completed_chunk<F>(
+    res: InFlightChunkResult,
+    chunks: &[ChunkDraft],
+    rel_path: &str,
+    total_chunks_in_file: usize,
+    completed_in_file: &mut usize,
+    file_embedded_unique: &mut usize,
+    queue: &mut VecDeque<PendingChunk>,
+    db: &mut Db,
+    limiter: &Arc<RateLimiter>,
+    session_vectors: &mut HashMap<String, Vec<f32>>,
+    stats: &mut IndexStats,
+    wait_for_daily_quota: bool,
+    on_progress: &mut F,
+) -> Result<ChunkStepOutcome>
+where
+    F: FnMut(ProgressEvent),
+{
+    match res.outcome {
+        Ok(embedded) => {
+            limiter
+                .record_success(res.permit_id, embedded.prompt_tokens)
+                .await;
+            let hash = &chunks[res.chunk_idx].chunk_hash;
+            db.save_pending_embedding(hash, &embedded.values, embedded.prompt_tokens)?;
+            db.add_tokens(embedded.prompt_tokens)?;
+            let pt_date = pacific_date_string(unix_now_secs());
+            db.increment_daily_calls(&pt_date, 1)?;
+            session_vectors.insert(hash.clone(), embedded.values);
+
+            stats.api_calls += 1;
+            stats.tokens_used += embedded.prompt_tokens;
+            stats.pending_chunks_saved += 1;
+            *file_embedded_unique += 1;
+            *completed_in_file = (*completed_in_file + 1).min(total_chunks_in_file);
+
+            on_progress(ProgressEvent::ChunkProcessed {
+                rel_path: rel_path.to_string(),
+                completed: *completed_in_file,
+                total: total_chunks_in_file,
+                cached: false,
+            });
+            Ok(ChunkStepOutcome::Continue)
+        }
+        Err(GemseekError::RateLimited {
+            kind,
+            retry_after_secs,
+            resume_at_unix,
+            message,
+        }) => {
+            let pause = QuotaPauseInfo {
+                kind,
+                resume_at_unix,
+                wait_secs: retry_after_secs,
+                reason: message,
+            };
+            limiter.record_429(res.permit_id, pause.clone()).await;
+
+            if kind == QuotaKind::Rpd && !wait_for_daily_quota {
+                return Ok(ChunkStepOutcome::DailyQuotaStop(pause));
+            }
+            if !wait_for_daily_quota && res.retries_429 >= MAX_FOREGROUND_429_RETRIES {
+                return Ok(ChunkStepOutcome::FileFailed(format!(
+                    "exceeded {MAX_FOREGROUND_429_RETRIES} rate-limit retries: {}",
+                    pause.reason
+                )));
+            }
+
+            queue.push_front(PendingChunk {
+                chunk_idx: res.chunk_idx,
+                retries_429: res.retries_429 + 1,
+            });
+            Ok(ChunkStepOutcome::Continue)
+        }
+        Err(err) => {
+            limiter.record_failure(res.permit_id).await;
+            Ok(ChunkStepOutcome::FileFailed(err.to_string()))
+        }
+    }
+}
+
+async fn drain_in_flight<'a, Fut>(
+    in_flight: &mut FuturesUnordered<Fut>,
+    chunks: &[ChunkDraft],
+    db: &mut Db,
+    limiter: &Arc<RateLimiter>,
+    session_vectors: &mut HashMap<String, Vec<f32>>,
+    stats: &mut IndexStats,
+) -> Result<()>
+where
+    Fut: std::future::Future<Output = InFlightChunkResult> + 'a,
+{
+    while let Some(res) = in_flight.next().await {
+        match res.outcome {
+            Ok(embedded) => {
+                limiter
+                    .record_success(res.permit_id, embedded.prompt_tokens)
+                    .await;
+                let hash = &chunks[res.chunk_idx].chunk_hash;
+                db.save_pending_embedding(hash, &embedded.values, embedded.prompt_tokens)?;
+                db.add_tokens(embedded.prompt_tokens)?;
+                let pt_date = pacific_date_string(unix_now_secs());
+                db.increment_daily_calls(&pt_date, 1)?;
+                session_vectors.insert(hash.clone(), embedded.values);
+                stats.api_calls += 1;
+                stats.tokens_used += embedded.prompt_tokens;
+                stats.pending_chunks_saved += 1;
+            }
+            Err(GemseekError::RateLimited {
+                kind,
+                retry_after_secs,
+                resume_at_unix,
+                message,
+            }) => {
+                let pause = QuotaPauseInfo {
+                    kind,
+                    resume_at_unix,
+                    wait_secs: retry_after_secs,
+                    reason: message,
+                };
+                limiter.record_429(res.permit_id, pause).await;
+            }
+            Err(_) => {
+                limiter.record_failure(res.permit_id).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_stop(stop_flag: &AtomicBool, check_db_stop: bool, db: &Db) -> bool {
+    if stop_flag.load(Ordering::Relaxed) {
+        return true;
+    }
+    if check_db_stop
+        && db
+            .get_daemon_state("stop_requested")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1")
+    {
+        return true;
+    }
+    false
 }
 
 fn record_skip_reason(
@@ -457,5 +809,254 @@ fn record_skip_reason(
                 reason: reason.to_string(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::FileKind;
+    use std::sync::atomic::AtomicUsize;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_embed_server(
+        responses: Vec<(u16, String)>,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let responses = Arc::new(responses);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx = calls_ref.fetch_add(1, Ordering::SeqCst);
+                let resp_pool = responses.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(h_end) = header_end
+                            && buf.len() >= h_end + content_len
+                        {
+                            break;
+                        }
+                    }
+
+                    let (status, body) = resp_pool
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| (200, ok_embed_body(128, 10)));
+                    let status_text = if status == 200 { "OK" } else { "Too Many Requests" };
+                    let http = format!(
+                        "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        (format!("http://{addr}/v1"), calls, handle)
+    }
+
+    fn ok_embed_body(dim: usize, tokens: u64) -> String {
+        let mut vals = vec![0.0f32; dim];
+        vals[0] = 1.0;
+        serde_json::json!({
+            "embedding": { "values": vals },
+            "usageMetadata": { "promptTokenCount": tokens }
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn resumes_partial_multichunk_file_after_rpd_pause() {
+        let dir = TempDir::new().unwrap();
+        let docs = dir.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let big_file = docs.join("book.md");
+        // Create ~6000 chars across lines -> 3 chunks
+        let mut content = String::new();
+        for i in 1..=80 {
+            content.push_str(&format!(
+                "Paragraph {i:03}: Distributed stream processing pipelines scale horizontally.\n"
+            ));
+        }
+        fs::write(&big_file, content).unwrap();
+
+        let db_path = dir.path().join("idx.db");
+        let mut db = Db::open(&db_path, Some("gemini-embedding-2"), Some(128)).unwrap();
+
+        let rpd_429 = serde_json::json!({
+            "error": {
+                "code": 429,
+                "message": "Quota exceeded for requests per day",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]
+                }]
+            }
+        })
+        .to_string();
+
+        let (base_url, calls, server) = spawn_mock_embed_server(vec![
+            (200, ok_embed_body(128, 12)),
+            (200, ok_embed_body(128, 15)),
+            (429, rpd_429),
+            (200, ok_embed_body(128, 18)),
+        ])
+        .await;
+
+        let client = GeminiClient::new(
+            "TEST_MOCK_KEY".into(),
+            "gemini-embedding-2".into(),
+            128,
+        )
+        .unwrap()
+        .with_base_url(base_url);
+
+        let opts = IndexOptions {
+            walk: WalkOptions {
+                allowed_kinds: FileKind::ALL.into_iter().collect(),
+                max_file_bytes: 1024 * 1024,
+                no_ignore: false,
+                hidden: false,
+                include_secrets: false,
+                active_db_path: Some(db_path.clone()),
+            },
+            pdf_pages_per_chunk: 1,
+            concurrency: 1,
+            prune: true,
+            force: false,
+            rate_limit: RateLimitConfig::unlimited(),
+            wait_for_daily_quota: false,
+        };
+
+        let s1 = run_index(&mut db, &client, std::slice::from_ref(&docs), &opts, |_| {})
+            .await
+            .unwrap();
+        assert!(matches!(
+            s1.paused_for_quota,
+            Some(QuotaPauseInfo {
+                kind: QuotaKind::Rpd,
+                ..
+            })
+        ));
+        assert_eq!(s1.api_calls, 2);
+        assert_eq!(s1.pending_chunks_saved, 2);
+        assert_eq!(db.pending_embedding_count().unwrap(), 2);
+        assert!(db.get_file_record(&big_file.canonicalize().unwrap().to_string_lossy()).unwrap().is_none());
+
+        // Second run completes only the remaining 1 chunk and clears pending_embeddings
+        let s2 = run_index(&mut db, &client, std::slice::from_ref(&docs), &opts, |_| {})
+            .await
+            .unwrap();
+        assert!(s2.paused_for_quota.is_none());
+        assert_eq!(s2.indexed, 1);
+        assert_eq!(s2.api_calls, 1);
+        assert_eq!(s2.chunks_reused, 2);
+        assert_eq!(db.pending_embedding_count().unwrap(), 0);
+        assert!(db.get_file_record(&big_file.canonicalize().unwrap().to_string_lossy()).unwrap().is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn retries_short_rpm_429_and_completes_without_losing_chunks() {
+        let dir = TempDir::new().unwrap();
+        let docs = dir.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let fpath = docs.join("notes.md");
+        let mut content = String::new();
+        for i in 1..=50 {
+            content.push_str(&format!(
+                "Note line {i:03}: Consistent hashing balances partitions cleanly.\n"
+            ));
+        }
+        fs::write(&fpath, content).unwrap();
+
+        let db_path = dir.path().join("idx.db");
+        let mut db = Db::open(&db_path, Some("gemini-embedding-2"), Some(128)).unwrap();
+
+        let rpm_429 = serde_json::json!({
+            "error": {
+                "code": 429,
+                "message": "Embed content requests per minute limit exceeded. Please retry in 1s."
+            }
+        })
+        .to_string();
+
+        let (base_url, calls, server) = spawn_mock_embed_server(vec![
+            (200, ok_embed_body(128, 10)),
+            (429, rpm_429),
+            (200, ok_embed_body(128, 10)),
+        ])
+        .await;
+
+        let client = GeminiClient::new(
+            "TEST_MOCK_KEY".into(),
+            "gemini-embedding-2".into(),
+            128,
+        )
+        .unwrap()
+        .with_base_url(base_url);
+
+        let opts = IndexOptions {
+            walk: WalkOptions {
+                allowed_kinds: FileKind::ALL.into_iter().collect(),
+                max_file_bytes: 1024 * 1024,
+                no_ignore: false,
+                hidden: false,
+                include_secrets: false,
+                active_db_path: Some(db_path),
+            },
+            pdf_pages_per_chunk: 1,
+            concurrency: 1,
+            prune: true,
+            force: false,
+            rate_limit: RateLimitConfig::unlimited(),
+            wait_for_daily_quota: false,
+        };
+
+        let stats = run_index(&mut db, &client, &[docs], &opts, |_| {})
+            .await
+            .unwrap();
+        assert!(stats.errors.is_empty());
+        assert!(stats.paused_for_quota.is_none());
+        assert_eq!(stats.indexed, 1);
+        assert_eq!(stats.api_calls, 2);
+        assert_eq!(stats.chunks_total, 2);
+        assert_eq!(db.pending_embedding_count().unwrap(), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        server.abort();
     }
 }

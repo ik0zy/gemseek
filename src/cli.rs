@@ -2,6 +2,10 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::config::{
+    DEFAULT_CONCURRENCY, DEFAULT_DAEMON_INTERVAL_SECS, DEFAULT_RPD_LIMIT, DEFAULT_RPM_LIMIT,
+    DEFAULT_TPM_LIMIT,
+};
 use crate::types::{FileKind, SearchMode};
 
 #[derive(Debug, Parser)]
@@ -48,18 +52,14 @@ pub enum Commands {
 
     /// Manage stored Gemini API credentials
     Auth(AuthArgs),
+
+    /// Run and manage the continuous background indexing daemon
+    Daemon(DaemonArgs),
 }
 
-#[derive(Debug, Args)]
-pub struct IndexArgs {
-    /// Files or directories to index (defaults to current directory)
-    #[arg(default_value = ".", value_name = "PATH")]
-    pub paths: Vec<PathBuf>,
-
-    /// Estimate chunks, tokens, and API cost without calling Gemini or modifying the index
-    #[arg(long)]
-    pub dry_run: bool,
-
+/// Shared file discovery and chunking filters.
+#[derive(Debug, Clone, Args)]
+pub struct FilterArgs {
     /// File modalities to include (comma-separated or repeatable: text,code,pdf,image)
     #[arg(long, value_delimiter = ',', value_name = "KIND")]
     pub kinds: Vec<FileKind>,
@@ -80,10 +80,6 @@ pub struct IndexArgs {
     #[arg(long, default_value_t = 1, value_name = "1..=6")]
     pub pdf_pages: usize,
 
-    /// Maximum concurrent Gemini embedding requests
-    #[arg(long, default_value_t = 4, value_name = "N")]
-    pub concurrency: usize,
-
     /// Do not respect .gitignore / .ignore rules
     #[arg(long)]
     pub no_ignore: bool,
@@ -99,10 +95,63 @@ pub struct IndexArgs {
     /// Keep stale index entries for files deleted from indexed directories
     #[arg(long)]
     pub no_prune: bool,
+}
+
+/// Shared sliding-window Gemini quota pacing flags.
+#[derive(Debug, Clone, Args)]
+pub struct RateLimitArgs {
+    /// Max embedding requests per minute (0 = unlimited)
+    #[arg(long, default_value_t = DEFAULT_RPM_LIMIT, value_name = "N")]
+    pub rpm: usize,
+
+    /// Max embedding tokens per minute (0 = unlimited)
+    #[arg(long, default_value_t = DEFAULT_TPM_LIMIT, value_name = "N")]
+    pub tpm: u64,
+
+    /// Max embedding requests per day in Pacific Time (0 = unlimited)
+    #[arg(long, default_value_t = DEFAULT_RPD_LIMIT, value_name = "N")]
+    pub rpd: usize,
+
+    /// Disable local RPM, TPM, and RPD pacing (useful on paid tier)
+    #[arg(long)]
+    pub unlimited: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct IndexArgs {
+    /// Files or directories to index (defaults to current directory)
+    #[arg(default_value = ".", value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
+
+    /// Estimate chunks, tokens, and API cost without calling Gemini or modifying the index
+    #[arg(long)]
+    pub dry_run: bool,
+
+    #[command(flatten)]
+    pub filter: FilterArgs,
+
+    /// Maximum concurrent Gemini embedding requests
+    #[arg(long, default_value_t = DEFAULT_CONCURRENCY, value_name = "N")]
+    pub concurrency: usize,
 
     /// Re-chunk and re-verify all files even if size/mtime/hash appear unchanged
     #[arg(long)]
     pub force: bool,
+
+    #[command(flatten)]
+    pub rate: RateLimitArgs,
+
+    /// Wait until midnight Pacific Time when daily quota resets instead of pausing and exiting
+    #[arg(long)]
+    pub wait_daily: bool,
+
+    /// Register path(s) and run indexing in a detached background daemon
+    #[arg(short = 'b', long)]
+    pub background: bool,
+
+    /// Rescan interval in seconds when running in background daemon mode
+    #[arg(long, default_value_t = DEFAULT_DAEMON_INTERVAL_SECS, value_name = "SECS")]
+    pub interval: u64,
 
     /// Emit machine-readable JSON output
     #[arg(long)]
@@ -200,6 +249,134 @@ pub enum AuthAction {
     Clear,
 }
 
+#[derive(Debug, Args)]
+pub struct DaemonArgs {
+    #[command(subcommand)]
+    pub action: DaemonAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonAction {
+    /// Start the detached background indexing daemon (optionally registering paths)
+    Start(DaemonStartArgs),
+
+    /// Add one or more folders/files to the daemon watch list
+    Add(DaemonAddArgs),
+
+    /// Remove folder(s)/file(s) from the daemon watch list
+    Remove(DaemonRemoveArgs),
+
+    /// Show live daemon status, quota counters, and watched paths
+    Status(StatusArgs),
+
+    /// View or follow daemon logs
+    Logs(DaemonLogsArgs),
+
+    /// Stop the running background daemon gracefully
+    Stop(StatusArgs),
+
+    /// Run the daemon loop in the foreground (used internally and by systemd)
+    Run(DaemonRunArgs),
+
+    /// Install and enable a Linux systemd --user service (`gemseek.service`)
+    InstallService,
+
+    /// Disable and remove the Linux systemd --user service
+    UninstallService,
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonStartArgs {
+    /// Optional files or directories to watch (defaults to existing watch roots, or `.` if none)
+    #[arg(value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
+
+    #[command(flatten)]
+    pub filter: FilterArgs,
+
+    #[command(flatten)]
+    pub rate: RateLimitArgs,
+
+    /// Maximum concurrent Gemini embedding requests
+    #[arg(long, default_value_t = DEFAULT_CONCURRENCY, value_name = "N")]
+    pub concurrency: usize,
+
+    /// Seconds between incremental directory scans while idle
+    #[arg(long, default_value_t = DEFAULT_DAEMON_INTERVAL_SECS, value_name = "SECS")]
+    pub interval: u64,
+
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonAddArgs {
+    /// Files or directories to add to the daemon watch list (defaults to current directory)
+    #[arg(default_value = ".", value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
+
+    #[command(flatten)]
+    pub filter: FilterArgs,
+
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonRemoveArgs {
+    /// Watched paths to remove
+    #[arg(value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
+
+    /// Remove all watched paths
+    #[arg(long)]
+    pub all: bool,
+
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonLogsArgs {
+    /// Number of trailing lines to show
+    #[arg(short = 'n', long, default_value_t = 50, value_name = "N")]
+    pub lines: usize,
+
+    /// Stream appended log lines until Ctrl-C
+    #[arg(short = 'f', long)]
+    pub follow: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonRunArgs {
+    /// Override RPM limit (0 = unlimited)
+    #[arg(long, value_name = "N")]
+    pub rpm: Option<usize>,
+
+    /// Override TPM limit (0 = unlimited)
+    #[arg(long, value_name = "N")]
+    pub tpm: Option<u64>,
+
+    /// Override daily RPD limit (0 = unlimited)
+    #[arg(long, value_name = "N")]
+    pub rpd: Option<usize>,
+
+    /// Disable local RPM, TPM, and RPD pacing
+    #[arg(long)]
+    pub unlimited: bool,
+
+    /// Override concurrent embedding requests
+    #[arg(long, value_name = "N")]
+    pub concurrency: Option<usize>,
+
+    /// Override rescan interval in seconds
+    #[arg(long, value_name = "SECS")]
+    pub interval: Option<u64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,11 +388,61 @@ mod tests {
             panic!("expected Index subcommand");
         };
         assert_eq!(args.paths, vec![PathBuf::from(".")]);
+        assert!(!args.background);
+        assert_eq!(args.rate.rpm, DEFAULT_RPM_LIMIT);
 
         let cli2 = Cli::try_parse_from(["gemseek", "index", "a", "b"]).unwrap();
         let Commands::Index(args2) = cli2.command else {
             panic!("expected Index subcommand");
         };
         assert_eq!(args2.paths, vec![PathBuf::from("a"), PathBuf::from("b")]);
+    }
+
+    #[test]
+    fn parses_background_unlimited_and_daemon_commands() {
+        let cli = Cli::try_parse_from([
+            "gemseek",
+            "index",
+            "--background",
+            "--unlimited",
+            "--pdf-pages",
+            "4",
+            "./docs",
+        ])
+        .unwrap();
+        let Commands::Index(args) = cli.command else {
+            panic!("expected Index");
+        };
+        assert!(args.background);
+        assert!(args.rate.unlimited);
+        assert_eq!(args.filter.pdf_pages, 4);
+
+        let d1 = Cli::try_parse_from([
+            "gemseek",
+            "daemon",
+            "start",
+            "./docs",
+            "--rpm",
+            "80",
+            "--interval",
+            "120",
+        ])
+        .unwrap();
+        let Commands::Daemon(DaemonArgs {
+            action: DaemonAction::Start(st),
+        }) = d1.command
+        else {
+            panic!("expected daemon start");
+        };
+        assert_eq!(st.paths, vec![PathBuf::from("./docs")]);
+        assert_eq!(st.rate.rpm, 80);
+        assert_eq!(st.interval, 120);
+
+        assert!(Cli::try_parse_from(["gemseek", "daemon", "add", "."]).is_ok());
+        assert!(Cli::try_parse_from(["gemseek", "daemon", "remove", "--all"]).is_ok());
+        assert!(Cli::try_parse_from(["gemseek", "daemon", "status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["gemseek", "daemon", "logs", "-f", "-n", "20"]).is_ok());
+        assert!(Cli::try_parse_from(["gemseek", "daemon", "stop"]).is_ok());
+        assert!(Cli::try_parse_from(["gemseek", "daemon", "install-service"]).is_ok());
     }
 }

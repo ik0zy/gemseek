@@ -145,6 +145,34 @@ pub struct FileIssue {
     pub reason: String,
 }
 
+/// Gemini quota dimension that triggered throttling or a pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuotaKind {
+    Rpm,
+    Tpm,
+    Rpd,
+}
+
+impl fmt::Display for QuotaKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            QuotaKind::Rpm => f.write_str("rpm"),
+            QuotaKind::Tpm => f.write_str("tpm"),
+            QuotaKind::Rpd => f.write_str("rpd"),
+        }
+    }
+}
+
+/// Information about a quota pause and when execution may resume.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuotaPauseInfo {
+    pub kind: QuotaKind,
+    pub resume_at_unix: i64,
+    pub wait_secs: u64,
+    pub reason: String,
+}
+
 /// Aggregate summary of a live indexing run.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IndexStats {
@@ -159,8 +187,11 @@ pub struct IndexStats {
     pub chunks_total: usize,
     pub chunks_embedded: usize,
     pub chunks_reused: usize,
+    pub pending_chunks_saved: usize,
     pub api_calls: usize,
     pub tokens_used: u64,
+    pub paused_for_quota: Option<QuotaPauseInfo>,
+    pub interrupted: bool,
     pub errors: Vec<FileIssue>,
 }
 
@@ -203,11 +234,63 @@ pub struct StatusReport {
     pub model: String,
     pub dimensions: usize,
     pub total_tokens: u64,
+    pub pending_cached_chunks: usize,
+    pub daily_calls_date: String,
+    pub daily_calls_count: usize,
+    pub watched_roots: usize,
     pub roots: Vec<RootStatus>,
     pub files_by_kind: BTreeMap<FileKind, usize>,
     pub chunks_by_kind: BTreeMap<FileKind, usize>,
     pub api_key_source: KeySource,
     pub api_key_masked: Option<String>,
+}
+
+/// Persisted configuration for a directory/file watched by the background daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchRootConfig {
+    pub path: String,
+    pub pdf_pages: usize,
+    pub kinds: Vec<FileKind>,
+    pub max_file_bytes: u64,
+    pub no_ignore: bool,
+    pub hidden: bool,
+    pub include_secrets: bool,
+    pub prune: bool,
+    pub added_at: i64,
+}
+
+/// Detailed runtime status of the background indexing daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonStatusReport {
+    pub running: bool,
+    pub stale_pid: bool,
+    pub pid: Option<u32>,
+    pub state: String,
+    pub db_path: String,
+    pub log_path: String,
+    pub started_at: Option<i64>,
+    pub updated_at: Option<i64>,
+    pub last_scan_at: Option<i64>,
+    pub current_file: Option<String>,
+    pub current_chunk: Option<usize>,
+    pub current_file_chunks: Option<usize>,
+    pub pause_reason: Option<String>,
+    pub resume_at: Option<i64>,
+    pub rpm_limit: usize,
+    pub tpm_limit: u64,
+    pub rpd_limit: usize,
+    pub interval_secs: u64,
+    pub concurrency: usize,
+    pub daily_calls_date: String,
+    pub daily_calls_count: usize,
+    pub pending_cached_chunks: usize,
+    pub session_files_indexed: usize,
+    pub session_chunks_embedded: usize,
+    pub session_chunks_reused: usize,
+    pub session_api_calls: usize,
+    pub session_tokens: u64,
+    pub last_error: Option<String>,
+    pub watch_roots: Vec<WatchRootConfig>,
 }
 
 /// Output of `gemseek remove`.

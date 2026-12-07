@@ -1,3 +1,4 @@
+use crate::types::QuotaKind;
 use thiserror::Error;
 
 /// Unified error type for gemseek core and CLI operations.
@@ -24,6 +25,17 @@ pub enum GemseekError {
     #[error("Invalid configuration or usage: {0}")]
     InvalidConfig(String),
 
+    #[error("Gemini API rate limit ({kind}) hit; retry in {retry_after_secs}s: {message}")]
+    RateLimited {
+        kind: QuotaKind,
+        retry_after_secs: u64,
+        resume_at_unix: i64,
+        message: String,
+    },
+
+    #[error("Interrupted by user signal")]
+    Interrupted,
+
     #[error("{0}")]
     Runtime(String),
 
@@ -42,12 +54,13 @@ pub enum GemseekError {
 
 impl GemseekError {
     /// Returns the process exit code matching CLI conventions:
-    /// 3 = auth error, 2 = usage/config/mismatch error, 1 = runtime/API error.
+    /// 3 = auth error, 2 = usage/config/mismatch error, 130 = interrupted, 1 = runtime/API error.
     pub fn exit_code(&self) -> i32 {
         match self {
             GemseekError::MissingApiKey => 3,
             GemseekError::Api { status, .. } if *status == 401 || *status == 403 => 3,
             GemseekError::ModelMismatch { .. } | GemseekError::InvalidConfig(_) => 2,
+            GemseekError::Interrupted => 130,
             _ => 1,
         }
     }

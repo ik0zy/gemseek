@@ -1,0 +1,10 @@
+pub mod chunker;
+pub mod cli;
+pub mod config;
+pub mod db;
+pub mod error;
+pub mod gemini;
+pub mod ignore;
+pub mod indexer;
+pub mod search;
+pub mod types;

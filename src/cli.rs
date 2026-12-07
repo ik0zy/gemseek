@@ -52,8 +52,8 @@ pub enum Commands {
 
 #[derive(Debug, Args)]
 pub struct IndexArgs {
-    /// Files or directories to index
-    #[arg(required = true, value_name = "PATH")]
+    /// Files or directories to index (defaults to current directory)
+    #[arg(default_value = ".", value_name = "PATH")]
     pub paths: Vec<PathBuf>,
 
     /// Estimate chunks, tokens, and API cost without calling Gemini or modifying the index
@@ -198,4 +198,24 @@ pub enum AuthAction {
 
     /// Remove any API key saved in ~/.config/gemseek/config.json
     Clear,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_defaults_to_current_directory_when_no_path_given() {
+        let cli = Cli::try_parse_from(["gemseek", "index"]).unwrap();
+        let Commands::Index(args) = cli.command else {
+            panic!("expected Index subcommand");
+        };
+        assert_eq!(args.paths, vec![PathBuf::from(".")]);
+
+        let cli2 = Cli::try_parse_from(["gemseek", "index", "a", "b"]).unwrap();
+        let Commands::Index(args2) = cli2.command else {
+            panic!("expected Index subcommand");
+        };
+        assert_eq!(args2.paths, vec![PathBuf::from("a"), PathBuf::from("b")]);
+    }
 }

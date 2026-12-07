@@ -46,12 +46,14 @@ gemseek auth status
 ### Preview indexing cost before sending anything
 
 ```bash
+gemseek index --dry-run            # current directory & subfolders
 gemseek index ./my-folder --dry-run
 ```
 
 ### Index local files
 
 ```bash
+gemseek index                      # current directory & subfolders (.)
 gemseek index ./notes ./src ./papers
 gemseek index ./docs --no-images --pdf-pages 1
 gemseek index ./project --json

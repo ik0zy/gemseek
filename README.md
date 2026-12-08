@@ -134,6 +134,9 @@ gemseek search "similar diagram with dark background" --image ./sketch.png
 # 100% offline keyword search (no API key or network needed)
 gemseek search "verify_jwt_token" --mode keyword
 
+# Include low-similarity vector matches (disable automatic relevance noise filter)
+gemseek search "broad topic" --min-score 0
+
 # Machine-readable JSON output
 gemseek search "database migrations" --json
 ```

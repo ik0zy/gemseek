@@ -56,6 +56,37 @@ struct ScoredCandidate {
     vector_score: Option<f32>,
     keyword_rank: Option<usize>,
     score: f32,
+    matching_chunks: usize,
+}
+
+/// Default cosine similarity floor per modality to filter out unrelated vector noise.
+/// `gemini-embedding-2` text-to-text pairs (using asymmetric task/title prefixes) sit at a higher
+/// baseline (~0.55-0.64 noise) than text-to-multimodal pairs (PDF/image/audio/video ~0.44-0.54).
+pub fn default_min_vector_score(model: &str, kind: FileKind, has_media_query: bool) -> f32 {
+    if has_media_query {
+        return 0.35;
+    }
+    if !model.starts_with("gemini-embedding-2") {
+        return 0.62;
+    }
+    match kind {
+        FileKind::Text | FileKind::Code | FileKind::Doc => 0.67,
+        FileKind::Pdf => 0.605,
+        FileKind::Image | FileKind::Audio | FileKind::Video => 0.56,
+    }
+}
+
+fn effective_vector_threshold(
+    model: &str,
+    kind: FileKind,
+    has_media_query: bool,
+    explicit: Option<f32>,
+) -> Option<f32> {
+    match explicit {
+        Some(s) if s <= 0.0 => None,
+        Some(s) => Some(s),
+        None => Some(default_min_vector_score(model, kind, has_media_query)),
+    }
 }
 
 /// Validates options, embeds the query if needed, and runs vector/FTS5/hybrid retrieval.
@@ -131,96 +162,105 @@ pub fn search_with_vector(
 ) -> Result<Vec<SearchHit>> {
     let limit = opts.limit.max(1);
     let pool = (limit * 15).max(150);
+    let has_media_query =
+        opts.image_path.is_some() || opts.audio_path.is_some() || opts.video_path.is_some();
 
-    let vec_ranked: Vec<(ChunkRow, f32)> = match (effective_mode, query_vec) {
+    let vec_ranked: Vec<(ChunkRow, f32, usize)> = match (effective_mode, query_vec) {
         (SearchMode::Vector | SearchMode::Hybrid, Some(qvec)) => {
-            vector_leg(db, qvec, opts, pool)?
+            vector_leg(db, qvec, opts, pool, has_media_query)?
         }
         _ => Vec::new(),
     };
 
-    let fts_ranked: Vec<ChunkRow> = match (effective_mode, clean_query.and_then(escape_fts5_query))
-    {
-        (SearchMode::Keyword | SearchMode::Hybrid, Some(fts_query)) => {
-            fts_leg(db, &fts_query, opts, pool)?
-        }
-        _ => Vec::new(),
-    };
+    let fts_ranked: Vec<(ChunkRow, usize)> =
+        match (effective_mode, clean_query.and_then(escape_fts5_query)) {
+            (SearchMode::Keyword | SearchMode::Hybrid, Some(fts_query)) => {
+                fts_leg(db, &fts_query, opts, pool)?
+            }
+            _ => Vec::new(),
+        };
 
     let mut merged: HashMap<i64, ScoredCandidate> = HashMap::new();
+    let merge_key = |row: &ChunkRow| if opts.chunks { row.chunk_id } else { row.file_id };
 
     match effective_mode {
         SearchMode::Vector => {
-            for (row, vscore) in vec_ranked {
-                if let Some(min_s) = opts.min_score
-                    && vscore < min_s
-                {
-                    continue;
-                }
+            for (row, vscore, count) in vec_ranked {
+                let key = merge_key(&row);
                 merged.insert(
-                    row.chunk_id,
+                    key,
                     ScoredCandidate {
                         row,
                         vector_score: Some(vscore),
                         keyword_rank: None,
                         score: vscore,
+                        matching_chunks: count,
                     },
                 );
             }
         }
         SearchMode::Keyword => {
-            for (idx, row) in fts_ranked.into_iter().enumerate() {
+            for (idx, (row, count)) in fts_ranked.into_iter().enumerate() {
                 let rank = idx + 1;
                 let score = 1.0 / (RRF_K + rank as f32);
+                let key = merge_key(&row);
                 merged.insert(
-                    row.chunk_id,
+                    key,
                     ScoredCandidate {
                         row,
                         vector_score: None,
                         keyword_rank: Some(rank),
                         score,
+                        matching_chunks: count,
                     },
                 );
             }
         }
         SearchMode::Hybrid => {
-            for (idx, (row, vscore)) in vec_ranked.into_iter().enumerate() {
+            for (idx, (row, vscore, count)) in vec_ranked.into_iter().enumerate() {
                 let rank = idx + 1;
                 let rrf = WEIGHT_VECTOR / (RRF_K + rank as f32);
+                let key = merge_key(&row);
                 merged.insert(
-                    row.chunk_id,
+                    key,
                     ScoredCandidate {
                         row,
                         vector_score: Some(vscore),
                         keyword_rank: None,
                         score: rrf,
+                        matching_chunks: count,
                     },
                 );
             }
 
-            for (idx, row) in fts_ranked.into_iter().enumerate() {
+            for (idx, (row, fts_count)) in fts_ranked.into_iter().enumerate() {
                 let rank = idx + 1;
                 let rrf = WEIGHT_FTS / (RRF_K + rank as f32);
-                match merged.get_mut(&row.chunk_id) {
+                let key = merge_key(&row);
+                match merged.get_mut(&key) {
                     Some(existing) => {
                         existing.keyword_rank = Some(rank);
                         existing.score += rrf;
+                        existing.matching_chunks = existing.matching_chunks.max(fts_count);
                     }
                     None => {
                         merged.insert(
-                            row.chunk_id,
+                            key,
                             ScoredCandidate {
                                 row,
                                 vector_score: None,
                                 keyword_rank: Some(rank),
                                 score: rrf,
+                                matching_chunks: fts_count,
                             },
                         );
                     }
                 }
             }
 
-            if let Some(min_s) = opts.min_score {
+            if let Some(min_s) = opts.min_score
+                && min_s > 0.0
+            {
                 merged.retain(|_, cand| cand.vector_score.is_some_and(|v| v >= min_s));
             }
         }
@@ -231,46 +271,22 @@ pub fn search_with_vector(
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(Ordering::Equal)
-            .then_with(|| a.row.chunk_id.cmp(&b.row.chunk_id))
-    });
-
-    if opts.chunks {
-        candidates.truncate(limit);
-        return Ok(candidates
-            .into_iter()
-            .map(|c| build_hit(c, 1, clean_query))
-            .collect());
-    }
-
-    // Group by file_id, keeping best-scoring representative chunk and counting matching chunks.
-    let mut by_file: HashMap<i64, (ScoredCandidate, usize)> = HashMap::new();
-    for cand in candidates {
-        let fid = cand.row.file_id;
-        match by_file.get_mut(&fid) {
-            Some((best, count)) => {
-                *count += 1;
-                if cand.score > best.score {
-                    *best = cand;
+            .then_with(|| {
+                if opts.chunks {
+                    a.row.chunk_id.cmp(&b.row.chunk_id)
+                } else {
+                    a.row.file_id.cmp(&b.row.file_id)
                 }
-            }
-            None => {
-                by_file.insert(fid, (cand, 1));
-            }
-        }
-    }
-
-    let mut grouped: Vec<(ScoredCandidate, usize)> = by_file.into_values().collect();
-    grouped.sort_by(|(a, _), (b, _)| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| a.row.file_id.cmp(&b.row.file_id))
+            })
     });
-    grouped.truncate(limit);
+    candidates.truncate(limit);
 
-    Ok(grouped
+    Ok(candidates
         .into_iter()
-        .map(|(best, count)| build_hit(best, count, clean_query))
+        .map(|c| {
+            let count = if opts.chunks { 1 } else { c.matching_chunks };
+            build_hit(c, count, clean_query)
+        })
         .collect())
 }
 
@@ -294,7 +310,8 @@ fn vector_leg(
     query_vec: &[f32],
     opts: &SearchOptions,
     pool: usize,
-) -> Result<Vec<(ChunkRow, f32)>> {
+    has_media_query: bool,
+) -> Result<Vec<(ChunkRow, f32, usize)>> {
     let (filter_sql, params) = build_filter_sql(opts, 1);
 
     let sql = format!(
@@ -329,14 +346,61 @@ fn vector_leg(
         Ok((row, blob))
     })?;
 
-    let mut scored = Vec::new();
+    if opts.chunks {
+        let mut scored = Vec::new();
+        for item in rows {
+            let (row, blob) = item?;
+            let sim = dot_product_blob(query_vec, &blob);
+            if let Some(min_s) =
+                effective_vector_threshold(db.model(), row.kind, has_media_query, opts.min_score)
+                && sim < min_s
+            {
+                continue;
+            }
+            scored.push((row, sim, 1usize));
+        }
+
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.0.chunk_id.cmp(&b.0.chunk_id))
+        });
+        scored.truncate(pool);
+        return Ok(scored);
+    }
+
+    // Group per file_id before truncating so one huge multi-thousand-chunk file cannot starve other files.
+    let mut by_file: HashMap<i64, (ChunkRow, f32, usize)> = HashMap::new();
     for item in rows {
         let (row, blob) = item?;
         let sim = dot_product_blob(query_vec, &blob);
-        scored.push((row, sim));
+        if let Some(min_s) =
+            effective_vector_threshold(db.model(), row.kind, has_media_query, opts.min_score)
+            && sim < min_s
+        {
+            continue;
+        }
+        let fid = row.file_id;
+        match by_file.get_mut(&fid) {
+            Some((best_row, best_sim, count)) => {
+                *count += 1;
+                if sim > *best_sim {
+                    *best_row = row;
+                    *best_sim = sim;
+                }
+            }
+            None => {
+                by_file.insert(fid, (row, sim, 1));
+            }
+        }
     }
 
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+    let mut scored: Vec<(ChunkRow, f32, usize)> = by_file.into_values().collect();
+    scored.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.0.file_id.cmp(&b.0.file_id))
+    });
     scored.truncate(pool);
     Ok(scored)
 }
@@ -346,7 +410,7 @@ fn fts_leg(
     fts_query: &str,
     opts: &SearchOptions,
     pool: usize,
-) -> Result<Vec<ChunkRow>> {
+) -> Result<Vec<(ChunkRow, usize)>> {
     let (filter_sql, mut params) = build_filter_sql(opts, 2);
     let mut all_params = Vec::with_capacity(params.len() + 2);
     all_params.push(Value::Text(fts_query.to_string()));
@@ -354,38 +418,70 @@ fn fts_leg(
     let limit_param_idx = all_params.len() + 1;
     all_params.push(Value::Integer(pool as i64));
 
-    let sql = format!(
-        "SELECT c.id, c.file_id, f.path, f.rel_path, f.kind, c.locator,
-                c.line_start, c.line_end, c.page_start, c.page_end,
-                c.time_start_secs, c.time_end_secs, c.content,
-                bm25(chunks_fts, 2.0, 1.0) AS rank_score
-         FROM chunks_fts
-         JOIN chunks c ON c.id = chunks_fts.rowid
-         JOIN files f ON f.id = c.file_id
-         WHERE chunks_fts MATCH ?1{filter_sql}
-         ORDER BY rank_score ASC
-         LIMIT ?{limit_param_idx}"
-    );
+    let sql = if opts.chunks {
+        format!(
+            "SELECT c.id, c.file_id, f.path, f.rel_path, f.kind, c.locator,
+                    c.line_start, c.line_end, c.page_start, c.page_end,
+                    c.time_start_secs, c.time_end_secs, c.content,
+                    1 AS file_match_count
+             FROM chunks_fts
+             JOIN chunks c ON c.id = chunks_fts.rowid
+             JOIN files f ON f.id = c.file_id
+             WHERE chunks_fts MATCH ?1{filter_sql}
+             ORDER BY bm25(chunks_fts, 2.0, 1.0) ASC
+             LIMIT ?{limit_param_idx}"
+        )
+    } else {
+        format!(
+            "WITH hits AS (
+                 SELECT c.id, c.file_id, f.path, f.rel_path, f.kind, c.locator,
+                        c.line_start, c.line_end, c.page_start, c.page_end,
+                        c.time_start_secs, c.time_end_secs, c.content,
+                        bm25(chunks_fts, 2.0, 1.0) AS rank_score
+                 FROM chunks_fts
+                 JOIN chunks c ON c.id = chunks_fts.rowid
+                 JOIN files f ON f.id = c.file_id
+                 WHERE chunks_fts MATCH ?1{filter_sql}
+             ),
+             ranked AS (
+                 SELECT *,
+                        ROW_NUMBER() OVER (PARTITION BY file_id ORDER BY rank_score ASC, id ASC) AS rn,
+                        COUNT(*) OVER (PARTITION BY file_id) AS file_match_count
+                 FROM hits
+             )
+             SELECT id, file_id, path, rel_path, kind, locator,
+                    line_start, line_end, page_start, page_end,
+                    time_start_secs, time_end_secs, content, file_match_count
+             FROM ranked
+             WHERE rn = 1
+             ORDER BY rank_score ASC
+             LIMIT ?{limit_param_idx}"
+        )
+    };
 
     let mut stmt = db.conn().prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(all_params.iter()), |r| {
         let kind_str: String = r.get(4)?;
         let kind = kind_str.parse::<FileKind>().unwrap_or(FileKind::Text);
-        Ok(ChunkRow {
-            chunk_id: r.get(0)?,
-            file_id: r.get(1)?,
-            path: r.get(2)?,
-            rel_path: r.get(3)?,
-            kind,
-            locator: r.get(5)?,
-            line_start: r.get::<_, Option<i64>>(6)?.map(|v| v as usize),
-            line_end: r.get::<_, Option<i64>>(7)?.map(|v| v as usize),
-            page_start: r.get::<_, Option<i64>>(8)?.map(|v| v as usize),
-            page_end: r.get::<_, Option<i64>>(9)?.map(|v| v as usize),
-            time_start_secs: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
-            time_end_secs: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),
-            content: r.get(12)?,
-        })
+        let count = r.get::<_, i64>(13)?.max(1) as usize;
+        Ok((
+            ChunkRow {
+                chunk_id: r.get(0)?,
+                file_id: r.get(1)?,
+                path: r.get(2)?,
+                rel_path: r.get(3)?,
+                kind,
+                locator: r.get(5)?,
+                line_start: r.get::<_, Option<i64>>(6)?.map(|v| v as usize),
+                line_end: r.get::<_, Option<i64>>(7)?.map(|v| v as usize),
+                page_start: r.get::<_, Option<i64>>(8)?.map(|v| v as usize),
+                page_end: r.get::<_, Option<i64>>(9)?.map(|v| v as usize),
+                time_start_secs: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+                time_end_secs: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),
+                content: r.get(12)?,
+            },
+            count,
+        ))
     })?;
 
     let mut out = Vec::new();
@@ -663,5 +759,239 @@ mod tests {
         .unwrap();
         assert_eq!(kw_hits.len(), 1);
         assert_eq!(kw_hits[0].rel_path, "code.rs");
+    }
+
+    fn vec_with_cos(dim: usize, target_cos: f32) -> Vec<f32> {
+        let mut v = vec![0.0f32; dim];
+        let c = target_cos.clamp(-1.0, 1.0);
+        v[0] = c;
+        v[1] = (1.0 - c * c).max(0.0).sqrt();
+        v
+    }
+
+    #[test]
+    fn filters_unrelated_vector_noise_by_modality_and_respects_min_score_zero() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("idx.db");
+        let mut db = Db::open(&db_path, Some("gemini-embedding-2"), Some(128)).unwrap();
+
+        let make_file = |name: &str, kind: FileKind, ext: &str| DiscoveredFile {
+            abs_path: PathBuf::from(format!("/tmp/{name}")),
+            rel_path: name.to_string(),
+            root_path: "/tmp".to_string(),
+            kind,
+            ext: ext.to_string(),
+            size_bytes: 100,
+            mtime_ns: 1,
+        };
+        let make_chunk = |hash: &str, content: &str| ChunkDraft {
+            chunk_index: 0,
+            chunk_hash: hash.to_string(),
+            locator: "p.1".to_string(),
+            line_start: None,
+            line_end: None,
+            page_start: Some(1),
+            page_end: Some(1),
+            time_start_secs: None,
+            time_end_secs: None,
+            fts_content: content.to_string(),
+            payload: ChunkPayload::Text(content.to_string()),
+            estimated_tokens: 5,
+            token_estimate: TokenEstimate::text_only(5),
+        };
+
+        // Noise text (0.61 < 0.67) and noise PDF (0.603 < 0.605)
+        db.upsert_file_chunks(
+            &make_file("noise.csv", FileKind::Text, "csv"),
+            "fh_n1",
+            &[(make_chunk("h_n1", "123,Alpha"), vec_with_cos(128, 0.61))],
+        )
+        .unwrap();
+        db.upsert_file_chunks(
+            &make_file("blank.pdf", FileKind::Pdf, "pdf"),
+            "fh_n2",
+            &[(make_chunk("h_n2", "pdf p.2"), vec_with_cos(128, 0.603))],
+        )
+        .unwrap();
+
+        // True matches: Text 0.78, Pdf 0.615, Image 0.61
+        db.upsert_file_chunks(
+            &make_file("real.md", FileKind::Text, "md"),
+            "fh_r1",
+            &[(make_chunk("h_r1", "real text match"), vec_with_cos(128, 0.78))],
+        )
+        .unwrap();
+        db.upsert_file_chunks(
+            &make_file("real.pdf", FileKind::Pdf, "pdf"),
+            "fh_r2",
+            &[(make_chunk("h_r2", "real pdf match"), vec_with_cos(128, 0.615))],
+        )
+        .unwrap();
+        db.upsert_file_chunks(
+            &make_file("real.png", FileKind::Image, "png"),
+            "fh_r3",
+            &[(make_chunk("h_r3", "image png"), vec_with_cos(128, 0.61))],
+        )
+        .unwrap();
+
+        let qv = unit_vec(128, 0);
+        let opts = SearchOptions {
+            query: Some("unrelated_kw_xyz".to_string()),
+            image_path: None,
+            audio_path: None,
+            video_path: None,
+            mode: SearchMode::Hybrid,
+            kinds: vec![],
+            path_prefix: None,
+            exts: vec![],
+            limit: 10,
+            chunks: false,
+            min_score: None,
+        };
+
+        let hits = search_with_vector(
+            &db,
+            Some(&qv),
+            Some("unrelated_kw_xyz"),
+            SearchMode::Hybrid,
+            &opts,
+        )
+        .unwrap();
+        let rels: Vec<&str> = hits.iter().map(|h| h.rel_path.as_str()).collect();
+        assert_eq!(rels, vec!["real.md", "real.pdf", "real.png"]);
+
+        // Passing --min-score 0 disables noise filtering and returns all 5 files
+        let all_opts = SearchOptions {
+            min_score: Some(0.0),
+            ..opts
+        };
+        let all_hits = search_with_vector(
+            &db,
+            Some(&qv),
+            Some("unrelated_kw_xyz"),
+            SearchMode::Hybrid,
+            &all_opts,
+        )
+        .unwrap();
+        assert_eq!(all_hits.len(), 5);
+    }
+
+    #[test]
+    fn hybrid_preserves_fts_hits_below_default_vector_cutoff_and_prevents_large_file_starvation() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("idx.db");
+        let mut db = Db::open(&db_path, Some("gemini-embedding-2"), Some(128)).unwrap();
+
+        // Large 200-chunk CSV file scoring 0.72 on every chunk
+        let big_csv = DiscoveredFile {
+            abs_path: PathBuf::from("/tmp/big.csv"),
+            rel_path: "big.csv".to_string(),
+            root_path: "/tmp".to_string(),
+            kind: FileKind::Text,
+            ext: "csv".to_string(),
+            size_bytes: 200_000,
+            mtime_ns: 1,
+        };
+        let mut big_chunks = Vec::with_capacity(200);
+        for i in 0..200 {
+            let content = if i == 150 {
+                "159946,Delta".to_string()
+            } else {
+                format!("{i},Gamma")
+            };
+            let draft = ChunkDraft {
+                chunk_index: i,
+                chunk_hash: format!("big_{i}"),
+                locator: format!("L{i}"),
+                line_start: Some(i + 1),
+                line_end: Some(i + 1),
+                page_start: None,
+                page_end: None,
+                time_start_secs: None,
+                time_end_secs: None,
+                fts_content: content.clone(),
+                payload: ChunkPayload::Text(content),
+                estimated_tokens: 3,
+                token_estimate: TokenEstimate::text_only(3),
+            };
+            let v = if i == 150 {
+                vec_with_cos(128, 0.2)
+            } else {
+                vec_with_cos(128, 0.72)
+            };
+            big_chunks.push((draft, v));
+        }
+        db.upsert_file_chunks(&big_csv, "fh_big", &big_chunks)
+            .unwrap();
+
+        // 1-chunk image file scoring 0.62 (below CSV's 0.72, would have been evicted by pool=150 before fix)
+        let img = DiscoveredFile {
+            abs_path: PathBuf::from("/tmp/cert.png"),
+            rel_path: "cert.png".to_string(),
+            root_path: "/tmp".to_string(),
+            kind: FileKind::Image,
+            ext: "png".to_string(),
+            size_bytes: 1000,
+            mtime_ns: 1,
+        };
+        let img_chunk = ChunkDraft {
+            chunk_index: 0,
+            chunk_hash: "img_0".to_string(),
+            locator: "100x100".to_string(),
+            line_start: None,
+            line_end: None,
+            page_start: None,
+            page_end: None,
+            time_start_secs: None,
+            time_end_secs: None,
+            fts_content: "image png".to_string(),
+            payload: ChunkPayload::Text("image png".to_string()),
+            estimated_tokens: 258,
+            token_estimate: TokenEstimate::image_only(258),
+        };
+        db.upsert_file_chunks(&img, "fh_img", &[(img_chunk, vec_with_cos(128, 0.62))])
+            .unwrap();
+
+        let qv = unit_vec(128, 0);
+        let opts = SearchOptions {
+            query: Some("certificate".to_string()),
+            image_path: None,
+            audio_path: None,
+            video_path: None,
+            mode: SearchMode::Vector,
+            kinds: vec![],
+            path_prefix: None,
+            exts: vec![],
+            limit: 5,
+            chunks: false,
+            min_score: None,
+        };
+        let vec_hits = search_with_vector(&db, Some(&qv), Some("certificate"), SearchMode::Vector, &opts)
+            .unwrap();
+        let rels: Vec<&str> = vec_hits.iter().map(|h| h.rel_path.as_str()).collect();
+        assert!(rels.contains(&"big.csv"));
+        assert!(
+            rels.contains(&"cert.png"),
+            "200-chunk CSV must not starve cert.png out of vector pool"
+        );
+
+        // Exact CSV row keyword search succeeds in Hybrid mode even with orthogonal query vector (cos=0.0)
+        let ortho_qv = unit_vec(128, 5);
+        let row_opts = SearchOptions {
+            query: Some("159946".to_string()),
+            mode: SearchMode::Hybrid,
+            ..opts
+        };
+        let row_hits = search_with_vector(
+            &db,
+            Some(&ortho_qv),
+            Some("159946"),
+            SearchMode::Hybrid,
+            &row_opts,
+        )
+        .unwrap();
+        assert_eq!(row_hits.len(), 1);
+        assert_eq!(row_hits[0].rel_path, "big.csv");
+        assert_eq!(row_hits[0].keyword_rank, Some(1));
     }
 }

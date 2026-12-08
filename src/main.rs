@@ -492,7 +492,13 @@ async fn cmd_search(
     if args.json {
         println!("{}", serde_json::to_string_pretty(&hits)?);
     } else if hits.is_empty() {
-        println!("No matching files found.");
+        if args.min_score.is_none() && args.mode != SearchMode::Keyword {
+            println!(
+                "No matching files found. (Pass --min-score 0 to include low-similarity matches.)"
+            );
+        } else {
+            println!("No matching files found.");
+        }
     } else {
         for (idx, hit) in hits.iter().enumerate() {
             let chunk_note = if hit.matching_chunks > 1 {

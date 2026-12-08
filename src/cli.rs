@@ -242,7 +242,7 @@ pub struct SearchArgs {
     #[arg(long)]
     pub chunks: bool,
 
-    /// Minimum cosine similarity threshold (applied to vector scores)
+    /// Minimum cosine similarity threshold (default: automatic noise filter; pass 0 to show all)
     #[arg(long, value_name = "F32")]
     pub min_score: Option<f32>,
 

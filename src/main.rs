@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use indicatif::{ProgressBar, ProgressStyle};
 
 use gemseek::cli::{
@@ -92,6 +92,12 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 daemon.action,
             )
             .await
+        }
+        Commands::Completions(args) => {
+            let mut cmd = Cli::command();
+            let bin_name = cmd.get_name().to_string();
+            clap_complete::generate(args.shell, &mut cmd, bin_name, &mut io::stdout());
+            Ok(())
         }
     }
 }

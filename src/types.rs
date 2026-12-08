@@ -11,12 +11,17 @@ use serde::{Deserialize, Serialize};
 )]
 #[serde(rename_all = "lowercase")]
 pub enum FileKind {
+    #[value(alias = "txt")]
     Text,
     Code,
+    #[value(aliases = ["docs", "document", "office"])]
     Doc,
     Pdf,
+    #[value(alias = "img")]
     Image,
+    #[value(alias = "snd")]
     Audio,
+    #[value(alias = "vid")]
     Video,
 }
 

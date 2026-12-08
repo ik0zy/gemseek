@@ -55,13 +55,23 @@ pub enum Commands {
 
     /// Run and manage the continuous background indexing daemon
     Daemon(DaemonArgs),
+
+    /// Generate shell Tab-completion script (bash, zsh, fish, powershell, elvish)
+    Completions(CompletionsArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CompletionsArgs {
+    /// Target shell
+    #[arg(value_enum, value_name = "SHELL")]
+    pub shell: clap_complete::Shell,
 }
 
 /// Shared file discovery and chunking filters.
 #[derive(Debug, Clone, Args)]
 pub struct FilterArgs {
     /// File modalities to include (comma-separated or repeatable: text,code,doc,pdf,image,audio,video)
-    #[arg(long, value_delimiter = ',', value_name = "KIND")]
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "KIND")]
     pub kinds: Vec<FileKind>,
 
     /// Skip office, presentation, spreadsheet, and ebook documents
@@ -213,7 +223,7 @@ pub struct SearchArgs {
     pub mode: SearchMode,
 
     /// Filter by file modality (repeatable or comma-separated)
-    #[arg(long = "kind", value_delimiter = ',', value_name = "KIND")]
+    #[arg(long = "kind", value_enum, value_delimiter = ',', value_name = "KIND")]
     pub kinds: Vec<FileKind>,
 
     /// Restrict results to files under this path prefix
@@ -532,5 +542,18 @@ mod tests {
         assert_eq!(sa.audio, Some(PathBuf::from("clip.flac")));
         assert_eq!(sa.video, Some(PathBuf::from("scene.mkv")));
         assert_eq!(sa.kinds, vec![FileKind::Audio, FileKind::Video, FileKind::Doc]);
+
+        let c_bash = Cli::try_parse_from(["gemseek", "completions", "bash"]).unwrap();
+        assert!(matches!(c_bash.command, Commands::Completions(_)));
+        let c_zsh = Cli::try_parse_from(["gemseek", "completions", "zsh"]).unwrap();
+        assert!(matches!(c_zsh.command, Commands::Completions(_)));
+        let c_fish = Cli::try_parse_from(["gemseek", "completions", "fish"]).unwrap();
+        assert!(matches!(c_fish.command, Commands::Completions(_)));
+
+        let s_alias = Cli::try_parse_from(["gemseek", "search", "hello", "--kind", "docs,img"]).unwrap();
+        let Commands::Search(sa2) = s_alias.command else {
+            panic!("expected Search");
+        };
+        assert_eq!(sa2.kinds, vec![FileKind::Doc, FileKind::Image]);
     }
 }

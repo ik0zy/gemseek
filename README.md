@@ -28,6 +28,22 @@ Or install into `~/.cargo/bin`:
 cargo install --path .
 ```
 
+### Shell Tab Completion
+
+```bash
+# Bash (auto-loaded by bash-completion)
+mkdir -p ~/.local/share/bash-completion/completions
+gemseek completions bash > ~/.local/share/bash-completion/completions/gemseek
+
+# Fish
+mkdir -p ~/.config/fish/completions
+gemseek completions fish > ~/.config/fish/completions/gemseek.fish
+
+# Zsh (ensure ~/.zfunc is in $fpath before compinit)
+mkdir -p ~/.zfunc
+gemseek completions zsh > ~/.zfunc/_gemseek
+```
+
 ## Authentication
 
 `gemseek` looks for your Gemini API key in this order:

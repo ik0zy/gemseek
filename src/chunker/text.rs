@@ -62,6 +62,7 @@ pub fn chunk_text_with_ext(
             chunk_plain_text(kind, &text, model, dimensions)
         }
         "srt" | "vtt" | "ass" | "ssa" => chunk_subtitles(ext, &text, kind, model, dimensions),
+        "lrc" => chunk_lrc(&text, kind, model, dimensions),
         "eml" | "mhtml" | "mht" => chunk_email(&text, kind, model, dimensions),
         _ => chunk_plain_text(kind, &text, model, dimensions),
     }
@@ -551,6 +552,163 @@ fn strip_subtitle_markup(s: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Parses LRC timed lyric lines into sorted `(start_secs, end_secs, clean_text)` cues.
+/// Supports `[mm:ss.xx]`, `[mm:ss.xxx]`, `[mm:ss:xx]`, `[mm:ss]`, multi-timestamp chorus lines
+/// (`[00:45.00][01:50.20]Chorus`), and enhanced `<mm:ss.xx>` inline word timestamps.
+pub fn parse_lrc_cues(raw: &str) -> Vec<(u64, u64, String)> {
+    let mut raw_cues: Vec<(u64, String)> = Vec::new();
+    for line in raw.lines() {
+        let mut rest = line.trim();
+        let mut timestamps = Vec::new();
+        while let Some(after_open) = rest.strip_prefix('[') {
+            let Some(close_idx) = after_open.find(']') else {
+                break;
+            };
+            let inside = &after_open[..close_idx];
+            if let Some(secs) = parse_lrc_timestamp(inside) {
+                timestamps.push(secs);
+                rest = after_open[close_idx + 1..].trim_start();
+            } else {
+                break;
+            }
+        }
+        if timestamps.is_empty() {
+            continue;
+        }
+        let cleaned = strip_subtitle_markup(rest);
+        if cleaned.is_empty() {
+            continue;
+        }
+        for ts in timestamps {
+            raw_cues.push((ts, cleaned.clone()));
+        }
+    }
+
+    if raw_cues.is_empty() {
+        return Vec::new();
+    }
+
+    raw_cues.sort_by_key(|(ts, _)| *ts);
+    let mut cues = Vec::with_capacity(raw_cues.len());
+    for i in 0..raw_cues.len() {
+        let (start, ref text) = raw_cues[i];
+        let end = if i + 1 < raw_cues.len() {
+            raw_cues[i + 1].0.max(start)
+        } else {
+            start.saturating_add(5)
+        };
+        cues.push((start, end, text.clone()));
+    }
+    cues
+}
+
+fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
+    let tag = tag.trim();
+    let (m_str, rest) = tag.split_once(':')?;
+    if m_str.is_empty() || !m_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let s_str = rest.split(['.', ':']).next()?;
+    if s_str.is_empty() || !s_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mins = m_str.parse::<u64>().ok()?;
+    let secs = s_str.parse::<u64>().ok()?;
+    Some(mins.saturating_mul(60).saturating_add(secs))
+}
+
+fn parse_lrc_metadata(raw: &str) -> Vec<String> {
+    let mut headers = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            continue;
+        };
+        let Some((k, v)) = inner.split_once(':') else {
+            continue;
+        };
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match k.trim().to_ascii_lowercase().as_str() {
+            "ti" => headers.push(format!("title: {val}")),
+            "ar" => headers.push(format!("artist: {val}")),
+            "al" => headers.push(format!("album: {val}")),
+            _ => {}
+        }
+    }
+    headers
+}
+
+fn chunk_lrc(raw: &str, kind: FileKind, model: &str, dimensions: usize) -> ChunkOutcome {
+    let cues = parse_lrc_cues(raw);
+    if cues.is_empty() {
+        return chunk_plain_text(kind, raw, model, dimensions);
+    }
+
+    let meta = parse_lrc_metadata(raw);
+    let mut chunks = Vec::new();
+    let mut buf = if meta.is_empty() {
+        String::new()
+    } else {
+        meta.join(" | ")
+    };
+    let mut win_start = cues[0].0;
+    let mut win_end = cues[0].1;
+
+    for (start, end, text) in cues {
+        if !buf.is_empty() && buf.chars().count() + text.chars().count() + 1 > 2_000 {
+            let locator = format!("{}-{}", format_mmss(win_start), format_mmss(win_end));
+            push_text_chunk(
+                &mut chunks,
+                kind,
+                model,
+                dimensions,
+                locator,
+                None,
+                None,
+                Some(win_start),
+                Some(win_end),
+                std::mem::take(&mut buf),
+            );
+            win_start = start;
+        }
+        if buf.is_empty() {
+            win_start = start;
+        } else {
+            buf.push('\n');
+        }
+        buf.push_str(&text);
+        win_end = win_end.max(end);
+    }
+
+    if !buf.is_empty() {
+        let locator = format!("{}-{}", format_mmss(win_start), format_mmss(win_end));
+        push_text_chunk(
+            &mut chunks,
+            kind,
+            model,
+            dimensions,
+            locator,
+            None,
+            None,
+            Some(win_start),
+            Some(win_end),
+            buf,
+        );
+    }
+
+    if chunks.is_empty() {
+        ChunkOutcome::Skipped(SkipReason::Empty)
+    } else {
+        ChunkOutcome::Chunks {
+            chunks,
+            warnings: Vec::new(),
+        }
+    }
+}
+
 fn chunk_subtitles(
     ext: &str,
     raw: &str,
@@ -1026,5 +1184,41 @@ mod tests {
         assert!(eml_c[0].fts_content.contains("Subject: Quarterly Roadmap"));
         assert!(eml_c[0].fts_content.contains("Ship & scale."));
         assert!(!eml_c[0].fts_content.contains("ignore()"));
+    }
+
+    #[test]
+    fn parses_lrc_lyrics_with_multi_timestamps_and_metadata() {
+        let lrc = "\
+[ti:Midnight Express]
+[ar:The Travelers]
+[al:Night Tracks]
+[offset:+100]
+[00:12.50]Meet me by the <00:13.20>midnight train
+[00:45.00][01:50.25]Rolling through the silver rain
+[01:10]Quiet city lights below
+";
+        let cues = parse_lrc_cues(lrc);
+        assert_eq!(cues.len(), 4);
+        assert_eq!(cues[0].0, 12);
+        assert_eq!(cues[0].2, "Meet me by the midnight train");
+        assert_eq!(cues[1].0, 45);
+        assert_eq!(cues[1].2, "Rolling through the silver rain");
+        assert_eq!(cues[2].0, 70);
+        assert_eq!(cues[2].2, "Quiet city lights below");
+        assert_eq!(cues[3].0, 110);
+        assert_eq!(cues[3].2, "Rolling through the silver rain");
+
+        let ChunkOutcome::Chunks { chunks, .. } =
+            chunk_text_with_ext(FileKind::Text, "lrc", lrc.as_bytes(), "gemini-embedding-2", 768)
+        else {
+            panic!("expected lrc chunks");
+        };
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].time_start_secs, Some(12));
+        assert_eq!(chunks[0].time_end_secs, Some(115));
+        assert_eq!(chunks[0].locator, "00:12-01:55");
+        assert!(chunks[0].fts_content.contains("title: Midnight Express"));
+        assert!(chunks[0].fts_content.contains("artist: The Travelers"));
+        assert!(chunks[0].fts_content.contains("Meet me by the midnight train"));
     }
 }

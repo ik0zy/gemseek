@@ -4,6 +4,7 @@ use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 
+use crate::chunker::text::{decode_text_bytes, parse_lrc_cues};
 use crate::chunker::{
     ChunkOutcome, ChunkerConfig, DryRunEstimate, MAX_INLINE_BYTES, SkipReason, compute_chunk_hash,
     compute_media_windows, format_mmss,
@@ -14,6 +15,9 @@ use crate::types::{ChunkDraft, ChunkPayload, FileKind, TokenEstimate};
 
 const PASSTHROUGH_AUDIO_BYTES: u64 = 8 * 1024 * 1024;
 const AUDIO_OVERLAP_SECS: usize = 5;
+const MAX_SIDECAR_LRC_BYTES: u64 = 512 * 1024;
+const MAX_TIMED_LYRICS_CHARS: usize = 12_000;
+const MAX_UNSYNCED_LYRICS_CHARS: usize = 16_000;
 pub const AUDIO_TOKENS_PER_SEC: u64 = 25;
 
 /// Parsed `ffprobe` metadata shared by audio and video chunkers.
@@ -28,6 +32,7 @@ pub struct MediaProbe {
     pub video_height: Option<u32>,
     pub subtitle_stream_idx: Option<usize>,
     pub tags_summary: String,
+    pub embedded_lyrics: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -52,6 +57,8 @@ struct FfprobeStream {
     duration: Option<String>,
     #[serde(default)]
     disposition: Option<FfprobeDisposition>,
+    #[serde(default)]
+    tags: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Deserialize)]
@@ -98,7 +105,11 @@ pub fn probe_media(path: &Path) -> std::result::Result<MediaProbe, SkipReason> {
         )));
     }
 
-    let parsed: FfprobeOutput = serde_json::from_slice(&out.stdout)
+    parse_probe_json(&out.stdout)
+}
+
+fn parse_probe_json(json_bytes: &[u8]) -> std::result::Result<MediaProbe, SkipReason> {
+    let parsed: FfprobeOutput = serde_json::from_slice(json_bytes)
         .map_err(|e| SkipReason::ParseError(format!("ffprobe JSON parse error: {e}")))?;
 
     let mut duration_secs = parsed
@@ -169,23 +180,51 @@ pub fn probe_media(path: &Path) -> std::result::Result<MediaProbe, SkipReason> {
     }
 
     let mut tag_parts = Vec::new();
-    if let Some(tags) = parsed.format.as_ref().and_then(|f| f.tags.as_ref()) {
+    let mut embedded_lyrics: Option<String> = None;
+
+    let mut collect_tags = |tags: &serde_json::Map<String, serde_json::Value>| {
         for (k, v) in tags {
+            let Some(s) = v.as_str() else {
+                continue;
+            };
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
             let kl = k.to_ascii_lowercase();
             if matches!(
                 kl.as_str(),
-                "title" | "artist" | "album" | "album_artist" | "genre" | "date" | "comment"
+                "title"
+                    | "artist"
+                    | "album"
+                    | "album_artist"
+                    | "genre"
+                    | "date"
+                    | "comment"
                     | "description"
-            ) && let Some(s) = v.as_str()
-            {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    tag_parts.push(format!("{kl}: {trimmed}"));
+            ) {
+                tag_parts.push(format!("{kl}: {trimmed}"));
+            } else if is_lyrics_tag_key(&kl) {
+                let replace = embedded_lyrics
+                    .as_ref()
+                    .is_none_or(|prev| trimmed.len() > prev.len());
+                if replace {
+                    embedded_lyrics = Some(trimmed.to_string());
                 }
             }
         }
+    };
+
+    if let Some(tags) = parsed.format.as_ref().and_then(|f| f.tags.as_ref()) {
+        collect_tags(tags);
+    }
+    for stream in &parsed.streams {
+        if let Some(tags) = stream.tags.as_ref() {
+            collect_tags(tags);
+        }
     }
     tag_parts.sort();
+    tag_parts.dedup();
 
     Ok(MediaProbe {
         duration_secs,
@@ -197,7 +236,88 @@ pub fn probe_media(path: &Path) -> std::result::Result<MediaProbe, SkipReason> {
         video_height,
         subtitle_stream_idx,
         tags_summary: tag_parts.join(" | "),
+        embedded_lyrics,
     })
+}
+
+fn is_lyrics_tag_key(kl: &str) -> bool {
+    matches!(
+        kl,
+        "lyrics"
+            | "unsyncedlyrics"
+            | "unsynced lyrics"
+            | "uslt"
+            | "syncedlyrics"
+            | "synced lyrics"
+            | "sylt"
+    ) || kl.starts_with("lyrics-")
+        || kl.starts_with("lyrics_")
+}
+
+fn load_sidecar_lrc(audio_path: &Path) -> Option<String> {
+    for ext in ["lrc", "LRC"] {
+        let candidate = audio_path.with_extension(ext);
+        if candidate == audio_path {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&candidate) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SIDECAR_LRC_BYTES {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&candidate)
+            && let Some(text) = decode_text_bytes(&bytes)
+            && !text.trim().is_empty()
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_audio_fts(
+    ext: &str,
+    range: &str,
+    tags_summary: &str,
+    timed_lyrics: &[(u64, u64, String)],
+    unsynced_lyrics: Option<&str>,
+    start: u64,
+    end: u64,
+    is_first_chunk: bool,
+) -> String {
+    let mut fts_parts = vec![format!("audio {ext} {range}")];
+    if !tags_summary.is_empty() {
+        fts_parts.push(tags_summary.to_string());
+    }
+    if !timed_lyrics.is_empty() {
+        let mut lines = String::new();
+        for (cs, ce, text) in timed_lyrics {
+            if *cs <= end && *ce >= start {
+                if !lines.is_empty() {
+                    lines.push(' ');
+                }
+                lines.push_str(text);
+                if lines.chars().count() >= MAX_TIMED_LYRICS_CHARS {
+                    break;
+                }
+            }
+        }
+        if !lines.is_empty() {
+            let capped: String = lines.chars().take(MAX_TIMED_LYRICS_CHARS).collect();
+            fts_parts.push(capped);
+        }
+    } else if is_first_chunk
+        && let Some(raw) = unsynced_lyrics
+    {
+        let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !normalized.is_empty() {
+            let capped: String = normalized.chars().take(MAX_UNSYNCED_LYRICS_CHARS).collect();
+            fts_parts.push(capped);
+        }
+    }
+    fts_parts.join(" | ")
 }
 
 /// Fast `ffprobe`-only dry-run estimate for audio files (zero transcoding).
@@ -256,6 +376,28 @@ pub fn chunk_audio(path: &Path, ext: &str, cfg: &ChunkerConfig) -> ChunkOutcome 
         }
     };
 
+    let sidecar_lrc = load_sidecar_lrc(path);
+    let timed_lyrics = sidecar_lrc
+        .as_deref()
+        .map(parse_lrc_cues)
+        .filter(|c| !c.is_empty())
+        .or_else(|| {
+            probe
+                .embedded_lyrics
+                .as_deref()
+                .map(parse_lrc_cues)
+                .filter(|c| !c.is_empty())
+        })
+        .unwrap_or_default();
+    let unsynced_lyrics: Option<&str> = if timed_lyrics.is_empty() {
+        probe
+            .embedded_lyrics
+            .as_deref()
+            .or(sidecar_lrc.as_deref())
+    } else {
+        None
+    };
+
     let mut chunks = Vec::new();
     let mut warnings = Vec::new();
 
@@ -302,11 +444,16 @@ pub fn chunk_audio(path: &Path, ext: &str, cfg: &ChunkerConfig) -> ChunkOutcome 
         }
 
         let est_tokens = dur * AUDIO_TOKENS_PER_SEC;
-        let mut fts_parts = vec![format!("audio {ext} {range}")];
-        if !probe.tags_summary.is_empty() {
-            fts_parts.push(probe.tags_summary.clone());
-        }
-        let fts_content = fts_parts.join(" | ");
+        let fts_content = build_audio_fts(
+            ext,
+            &range,
+            &probe.tags_summary,
+            &timed_lyrics,
+            unsynced_lyrics,
+            start,
+            end,
+            chunks.is_empty(),
+        );
 
         let payload = ChunkPayload::InlineData { mime_type, data };
         let chunk_hash = compute_chunk_hash(&cfg.model, cfg.dimensions, FileKind::Audio, &payload);
@@ -507,5 +654,124 @@ mod tests {
             }
             _ => panic!("expected inline audio data"),
         }
+    }
+
+    #[test]
+    fn parses_embedded_lyrics_tags_and_lrc_windows_offline() {
+        // ID3v2 USLT (format.tags["lyrics-eng"])
+        let mp3_json = serde_json::json!({
+            "format": {
+                "duration": "180.0",
+                "tags": {
+                    "title": "Night Train",
+                    "artist": "Solo",
+                    "lyrics-eng": "Meet me by the midnight train"
+                }
+            },
+            "streams": [{ "codec_type": "audio", "codec_name": "mp3" }]
+        })
+        .to_string();
+        let probe_mp3 = parse_probe_json(mp3_json.as_bytes()).unwrap();
+        assert_eq!(
+            probe_mp3.embedded_lyrics.as_deref(),
+            Some("Meet me by the midnight train")
+        );
+        assert!(probe_mp3.tags_summary.contains("title: Night Train"));
+
+        // Vorbis/Opus stream-level tags (streams[0].tags["LYRICS"])
+        let ogg_json = serde_json::json!({
+            "format": { "duration": "90.0" },
+            "streams": [{
+                "codec_type": "audio",
+                "codec_name": "vorbis",
+                "tags": {
+                    "TITLE": "Ocean Song",
+                    "LYRICS": "[00:05.00]Golden sunlight\n[01:10.00]Silver moon"
+                }
+            }]
+        })
+        .to_string();
+        let probe_ogg = parse_probe_json(ogg_json.as_bytes()).unwrap();
+        assert!(probe_ogg.tags_summary.contains("title: Ocean Song"));
+        let cues = parse_lrc_cues(probe_ogg.embedded_lyrics.as_deref().unwrap());
+        let fts_win1 = build_audio_fts("ogg", "00:00-01:00", &probe_ogg.tags_summary, &cues, None, 0, 60, true);
+        let fts_win2 = build_audio_fts("ogg", "00:55-01:30", &probe_ogg.tags_summary, &cues, None, 55, 90, false);
+        assert!(fts_win1.contains("Golden sunlight"));
+        assert!(!fts_win1.contains("Silver moon"));
+        assert!(fts_win2.contains("Silver moon"));
+
+        // Unsynced lyrics attached only to first chunk
+        let u1 = build_audio_fts("mp3", "00:00-02:00", "", &[], Some("Meet me by the midnight train"), 0, 120, true);
+        let u2 = build_audio_fts("mp3", "01:55-03:00", "", &[], Some("Meet me by the midnight train"), 115, 180, false);
+        assert!(u1.contains("Meet me by the midnight train"));
+        assert!(!u2.contains("Meet me by the midnight train"));
+    }
+
+    #[test]
+    fn extracts_embedded_lyrics_and_sidecar_lrc_into_audio_fts() {
+        let Some(ffmpeg) = find_in_path("ffmpeg") else {
+            return;
+        };
+        if find_in_path("ffprobe").is_none() {
+            return;
+        }
+
+        let dir = TempDir::new().unwrap();
+        let flac_embedded = dir.path().join("embedded.flac");
+        let ok1 = Command::new(&ffmpeg)
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=2",
+                "-metadata",
+                "title=Midnight Test",
+                "-metadata",
+                "lyrics=Golden sunlight on the ocean waves",
+                "-y",
+            ])
+            .arg(&flac_embedded)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok1);
+
+        let cfg = ChunkerConfig::new("gemini-embedding-2", 768);
+        let ChunkOutcome::Chunks { chunks, .. } = chunk_audio(&flac_embedded, "flac", &cfg) else {
+            panic!("expected embedded lyrics chunks");
+        };
+        assert!(chunks[0].fts_content.contains("Golden sunlight on the ocean waves"));
+
+        let flac_sidecar = dir.path().join("sidecar.flac");
+        let ok2 = Command::new(&ffmpeg)
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=523:duration=2",
+                "-y",
+            ])
+            .arg(&flac_sidecar)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok2);
+        fs::write(
+            dir.path().join("sidecar.lrc"),
+            "[00:00.50]First verse line\n[00:01.50]Second chorus line\n",
+        )
+        .unwrap();
+
+        let ChunkOutcome::Chunks { chunks: sc_chunks, .. } =
+            chunk_audio(&flac_sidecar, "flac", &cfg)
+        else {
+            panic!("expected sidecar lrc chunks");
+        };
+        assert!(sc_chunks[0].fts_content.contains("First verse line"));
+        assert!(sc_chunks[0].fts_content.contains("Second chorus line"));
     }
 }

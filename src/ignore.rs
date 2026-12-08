@@ -89,6 +89,7 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "ass",
     "ssa",
     "sub",
+    "lrc",
     "eml",
     "mbox",
     "mhtml",
@@ -549,6 +550,10 @@ mod tests {
         assert_eq!(
             classify_path(Path::new("captions.srt")),
             Some((FileKind::Text, "srt".to_string()))
+        );
+        assert_eq!(
+            classify_path(Path::new("song.lrc")),
+            Some((FileKind::Text, "lrc".to_string()))
         );
         assert_eq!(
             classify_path(Path::new("message.eml")),

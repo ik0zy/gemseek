@@ -3,12 +3,12 @@
 Lightweight multimodal local file semantic search powered by Google's **Gemini Embedding API** (`gemini-embedding-2`) and local **SQLite** (cosine similarity + FTS5 hybrid search).
 
 - **Universal multimodal in one shared vector space:**
-  - **Text & rich text:** `.txt`, `.md`, `.rst`, `.org`, `.tex`, `.json`, `.yaml`, `.toml`, `.csv`, `.tsv`, `.log`, `.ipynb` (Jupyter notebooks), `.srt`/`.vtt`/`.ass` (subtitles), `.eml`/`.mhtml` (emails), `.html`, `.xml`, with UTF-8 / UTF-16 / Windows-1252 decoding.
+  - **Text & rich text:** `.txt`, `.md`, `.rst`, `.org`, `.tex`, `.json`, `.yaml`, `.toml`, `.csv`, `.tsv`, `.log`, `.ipynb` (Jupyter notebooks), `.srt`/`.vtt`/`.ass` (subtitles), `.lrc` (synced lyrics), `.eml`/`.mhtml` (emails), `.html`, `.xml`, with UTF-8 / UTF-16 / Windows-1252 decoding.
   - **Source code:** Rust, Python, JS/TS, Go, C/C++, Java, Kotlin, Swift, Zig, Shell, SQL, Nix, Dockerfile, Makefile, and 50+ more.
   - **Office, presentations, spreadsheets & ebooks (`doc`):** `.pptx`, `.pptm`, `.ppsx`, `.potx`, `.ppt`, `.docx`, `.docm`, `.dotx`, `.doc`, `.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`, `.odt`, `.odp`, `.rtf`, `.epub`, `.fb2`, `.pages`, `.numbers` (pure-Rust extractors built in; optional LibreOffice `soffice` for legacy `.ppt`/`.doc` and `--visual-docs` slide rendering).
   - **PDFs (`pdf`):** split into configurable 1–6 page chunks with text + visual page understanding.
   - **Images (`image`):** `.png`, `.jpg`, `.webp`, `.gif`, `.bmp`, `.tiff`, `.ico`, `.qoi`, `.tga`, `.pnm`, plus `.heic`/`.heif`/`.avif`/`.jxl`/`.svg` (via optional `heif-convert` / `magick` / `ffmpeg`).
-  - **Audio (`audio`):** `.mp3`, `.flac`, `.wav`, `.m4a`, `.aac`, `.ogg`, `.opus`, `.wma`, `.aiff`, `.alac`, `.ape`, `.wv`, `.mka`, `.amr`, `.ac3`, `.dts`, `.mid` (streamed & chunked via `ffmpeg`/`ffprobe`, default 120s chunks with 5s overlap).
+  - **Audio (`audio`):** `.mp3`, `.flac`, `.wav`, `.m4a`, `.aac`, `.ogg`, `.opus`, `.wma`, `.aiff`, `.alac`, `.ape`, `.wv`, `.mka`, `.amr`, `.ac3`, `.dts`, `.mid` (streamed & chunked via `ffmpeg`/`ffprobe`, default 120s chunks with 5s overlap; automatically indexes embedded `lyrics`/`USLT`/Vorbis tags and sidecar `.lrc` files into FTS5 at zero extra API cost).
   - **Video (`video`):** `.mkv`, `.mp4`, `.mov`, `.webm`, `.avi`, `.m4v`, `.wmv`, `.flv`, `.mpg`, `.mpeg`, `.m2ts`, `.mts`, `.vob`, `.ogv`, `.3gp`, `.rmvb` (downscaled H.264 visual clips + separate audio-track embeddings + embedded subtitle FTS5 indexing via `ffmpeg`/`ffprobe`).
 - **Light footprint:** no local ML model weights or GPU required; compiled as a single Rust binary backed by a reusable library crate (`gemseek`) for future desktop/Tauri or MCP integrations.
 - **Resumable & rate-limit aware:** saves every embedded chunk immediately to SQLite (`pending_embeddings`), parses Gemini HTTP 429 `RetryInfo` / `"Please retry in Xs"` delays, and paces requests within free-tier quotas by default (`90 RPM`, `27K TPM`, `950 RPD`).

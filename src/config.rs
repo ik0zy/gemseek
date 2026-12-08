@@ -4,15 +4,20 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GemseekError, Result};
-use crate::types::{FileKind, KeySource};
+use crate::types::{KeySource, TokenEstimate};
 
 pub const DEFAULT_MODEL: &str = "gemini-embedding-2";
 pub const DEFAULT_DIMENSIONS: usize = 768;
 pub const MIN_DIMENSIONS: usize = 128;
 pub const MAX_DIMENSIONS: usize = 3072;
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
+pub const DEFAULT_MAX_MEDIA_BYTES: u64 = 2048 * 1024 * 1024;
 pub const DEFAULT_PDF_PAGES_PER_CHUNK: usize = 1;
 pub const MAX_PDF_PAGES_PER_CHUNK: usize = 6;
+pub const DEFAULT_AUDIO_CHUNK_SECS: usize = 120;
+pub const MAX_AUDIO_CHUNK_SECS: usize = 180;
+pub const DEFAULT_VIDEO_CHUNK_SECS: usize = 60;
+pub const MAX_VIDEO_CHUNK_SECS: usize = 120;
 pub const DEFAULT_CONCURRENCY: usize = 4;
 
 /// Default pacing caps tuned below Google AI Studio Free Tier limits (100 RPM, 30K TPM, 1K RPD),
@@ -27,6 +32,10 @@ pub const DEFAULT_DAEMON_INTERVAL_SECS: u64 = 60;
 pub const GEMINI_2_TEXT_USD_PER_M: f64 = 0.20;
 /// Image / visual PDF page rate for gemini-embedding-2: $0.45 / 1M tokens.
 pub const GEMINI_2_IMAGE_USD_PER_M: f64 = 0.45;
+/// Audio rate for gemini-embedding-2: $6.50 / 1M tokens (~$0.00016/sec).
+pub const GEMINI_2_AUDIO_USD_PER_M: f64 = 6.50;
+/// Video rate for gemini-embedding-2: $12.00 / 1M tokens (~$0.00079/frame).
+pub const GEMINI_2_VIDEO_USD_PER_M: f64 = 12.00;
 /// Legacy text-only model rate: $0.15 / 1M tokens.
 pub const GEMINI_001_TEXT_USD_PER_M: f64 = 0.15;
 
@@ -188,28 +197,44 @@ pub fn mask_key(key: &str) -> String {
     format!("{prefix}...{suffix}")
 }
 
-/// Estimates paid-tier USD cost for embedding a chunk given model and token breakdown.
-pub fn estimate_chunk_cost_usd(
-    model: &str,
-    kind: FileKind,
-    total_tokens: u64,
-    visual_tokens: u64,
-) -> f64 {
+/// Estimates paid-tier USD cost for embedding a chunk given model and modality token breakdown.
+pub fn estimate_chunk_cost_usd(model: &str, est: &TokenEstimate) -> f64 {
     if model.starts_with("gemini-embedding-001") {
-        return (total_tokens as f64 / 1_000_000.0) * GEMINI_001_TEXT_USD_PER_M;
+        return (est.total() as f64 / 1_000_000.0) * GEMINI_001_TEXT_USD_PER_M;
     }
-    let visual = visual_tokens.min(total_tokens);
-    let text = total_tokens.saturating_sub(visual);
-    match kind {
-        FileKind::Image => (total_tokens as f64 / 1_000_000.0) * GEMINI_2_IMAGE_USD_PER_M,
-        FileKind::Pdf => {
-            (visual as f64 / 1_000_000.0) * GEMINI_2_IMAGE_USD_PER_M
-                + (text as f64 / 1_000_000.0) * GEMINI_2_TEXT_USD_PER_M
+    (est.text as f64 / 1_000_000.0) * GEMINI_2_TEXT_USD_PER_M
+        + (est.image as f64 / 1_000_000.0) * GEMINI_2_IMAGE_USD_PER_M
+        + (est.audio as f64 / 1_000_000.0) * GEMINI_2_AUDIO_USD_PER_M
+        + (est.video as f64 / 1_000_000.0) * GEMINI_2_VIDEO_USD_PER_M
+}
+
+/// Checks `PATH` for optional external converter binaries.
+pub fn detect_external_tools() -> Vec<String> {
+    const CANDIDATES: &[&str] = &["ffmpeg", "ffprobe", "soffice", "magick", "heif-convert"];
+    CANDIDATES
+        .iter()
+        .filter(|name| find_in_path(name).is_some())
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// Finds an executable by name in the current `PATH`.
+pub fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
         }
-        FileKind::Text | FileKind::Code => {
-            (total_tokens as f64 / 1_000_000.0) * GEMINI_2_TEXT_USD_PER_M
+        #[cfg(windows)]
+        {
+            let with_exe = dir.join(format!("{name}.exe"));
+            if with_exe.is_file() {
+                return Some(with_exe);
+            }
         }
     }
+    None
 }
 
 #[cfg(test)]
@@ -263,5 +288,31 @@ mod tests {
         assert!(clear_stored_api_key(&cfg_path).unwrap());
         assert_eq!(load_stored_api_key(&cfg_path), None);
         assert!(!clear_stored_api_key(&cfg_path).unwrap());
+    }
+
+    #[test]
+    fn cost_estimation_handles_all_modalities() {
+        let text_cost = estimate_chunk_cost_usd("gemini-embedding-2", &TokenEstimate::text_only(1_000_000));
+        assert!((text_cost - 0.20).abs() < 1e-9);
+
+        let img_cost = estimate_chunk_cost_usd("gemini-embedding-2", &TokenEstimate::image_only(1_000_000));
+        assert!((img_cost - 0.45).abs() < 1e-9);
+
+        let audio_cost = estimate_chunk_cost_usd("gemini-embedding-2", &TokenEstimate::audio_only(1_000_000));
+        assert!((audio_cost - 6.50).abs() < 1e-9);
+
+        let video_cost = estimate_chunk_cost_usd("gemini-embedding-2", &TokenEstimate::video_only(1_000_000));
+        assert!((video_cost - 12.00).abs() < 1e-9);
+
+        let blended = estimate_chunk_cost_usd(
+            "gemini-embedding-2",
+            &TokenEstimate {
+                text: 500_000,
+                image: 500_000,
+                audio: 0,
+                video: 0,
+            },
+        );
+        assert!((blended - 0.325).abs() < 1e-9);
     }
 }

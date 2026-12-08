@@ -8,19 +8,24 @@ description = "Lightweight multimodal local file semantic search powered by the 
 anyhow = "1.0"
 base64 = "0.23"
 blake3 = "1.8"
+calamine = "0.40"
+cfb = "0.17"
 clap = { version = "4.6", features = ["derive", "env"] }
 dirs = "7.0"
+encoding_rs = "0.8"
 futures = "0.3"
 ignore = "0.4"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico", "pnm", "qoi", "tga"] }
 indicatif = "0.18"
 lopdf = "0.48"
+quick-xml = "0.42"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "gzip"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "signal", "net"] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -49,6 +49,8 @@ CREATE TABLE IF NOT EXISTS chunks (
     line_end INTEGER,
     page_start INTEGER,
     page_end INTEGER,
+    time_start_secs INTEGER,
+    time_end_secs INTEGER,
     content TEXT NOT NULL,
     embedding BLOB NOT NULL,
     UNIQUE(file_id, chunk_index)
@@ -79,6 +81,11 @@ CREATE TABLE IF NOT EXISTS watch_roots (
     pdf_pages       INTEGER NOT NULL DEFAULT 1,
     kinds_json      TEXT NOT NULL,
     max_file_bytes  INTEGER NOT NULL,
+    max_media_bytes INTEGER NOT NULL DEFAULT 2147483648,
+    audio_secs      INTEGER NOT NULL DEFAULT 120,
+    video_secs      INTEGER NOT NULL DEFAULT 60,
+    video_audio     INTEGER NOT NULL DEFAULT 1,
+    visual_docs     INTEGER NOT NULL DEFAULT 0,
     no_ignore       INTEGER NOT NULL DEFAULT 0,
     hidden          INTEGER NOT NULL DEFAULT 0,
     include_secrets INTEGER NOT NULL DEFAULT 0,
@@ -151,6 +158,7 @@ impl Db {
              PRAGMA synchronous = NORMAL;",
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_schema(&conn)?;
 
         let existing_model = read_meta(&conn, "model")?;
         let existing_dim = read_meta(&conn, "dimensions")?
@@ -409,8 +417,8 @@ impl Db {
         {
             let mut insert_chunk = tx.prepare(
                 "INSERT INTO chunks
-                 (file_id, chunk_index, chunk_hash, locator, line_start, line_end, page_start, page_end, content, embedding)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 (file_id, chunk_index, chunk_hash, locator, line_start, line_end, page_start, page_end, time_start_secs, time_end_secs, content, embedding)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )?;
             let mut insert_fts = tx.prepare(
                 "INSERT INTO chunks_fts(rowid, rel_path, content) VALUES (?1, ?2, ?3)",
@@ -430,6 +438,8 @@ impl Db {
                     draft.line_end.map(|v| v as i64),
                     draft.page_start.map(|v| v as i64),
                     draft.page_end.map(|v| v as i64),
+                    draft.time_start_secs.map(|v| v as i64),
+                    draft.time_end_secs.map(|v| v as i64),
                     draft.fts_content,
                     blob,
                 ])?;
@@ -500,12 +510,21 @@ impl Db {
     pub fn upsert_watch_root(&self, cfg: &WatchRootConfig) -> Result<()> {
         let kinds_json = serde_json::to_string(&cfg.kinds)?;
         self.conn.execute(
-            "INSERT INTO watch_roots(path, pdf_pages, kinds_json, max_file_bytes, no_ignore, hidden, include_secrets, prune, added_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO watch_roots(
+                path, pdf_pages, kinds_json, max_file_bytes,
+                max_media_bytes, audio_secs, video_secs, video_audio, visual_docs,
+                no_ignore, hidden, include_secrets, prune, added_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(path) DO UPDATE SET
                pdf_pages = excluded.pdf_pages,
                kinds_json = excluded.kinds_json,
                max_file_bytes = excluded.max_file_bytes,
+               max_media_bytes = excluded.max_media_bytes,
+               audio_secs = excluded.audio_secs,
+               video_secs = excluded.video_secs,
+               video_audio = excluded.video_audio,
+               visual_docs = excluded.visual_docs,
                no_ignore = excluded.no_ignore,
                hidden = excluded.hidden,
                include_secrets = excluded.include_secrets,
@@ -515,6 +534,11 @@ impl Db {
                 cfg.pdf_pages as i64,
                 kinds_json,
                 cfg.max_file_bytes as i64,
+                cfg.max_media_bytes as i64,
+                cfg.audio_secs as i64,
+                cfg.video_secs as i64,
+                i64::from(cfg.video_audio),
+                i64::from(cfg.visual_docs),
                 i64::from(cfg.no_ignore),
                 i64::from(cfg.hidden),
                 i64::from(cfg.include_secrets),
@@ -527,7 +551,9 @@ impl Db {
 
     pub fn list_watch_roots(&self) -> Result<Vec<WatchRootConfig>> {
         let mut stmt = self.conn.prepare(
-            "SELECT path, pdf_pages, kinds_json, max_file_bytes, no_ignore, hidden, include_secrets, prune, added_at
+            "SELECT path, pdf_pages, kinds_json, max_file_bytes,
+                    max_media_bytes, audio_secs, video_secs, video_audio, visual_docs,
+                    no_ignore, hidden, include_secrets, prune, added_at
              FROM watch_roots
              ORDER BY added_at ASC, path ASC",
         )?;
@@ -540,11 +566,16 @@ impl Db {
                 pdf_pages: r.get::<_, i64>(1)?.max(1) as usize,
                 kinds,
                 max_file_bytes: r.get::<_, i64>(3)?.max(1) as u64,
-                no_ignore: r.get::<_, i64>(4)? != 0,
-                hidden: r.get::<_, i64>(5)? != 0,
-                include_secrets: r.get::<_, i64>(6)? != 0,
-                prune: r.get::<_, i64>(7)? != 0,
-                added_at: r.get(8)?,
+                max_media_bytes: r.get::<_, i64>(4)?.max(0) as u64,
+                audio_secs: r.get::<_, i64>(5)?.clamp(10, 180) as usize,
+                video_secs: r.get::<_, i64>(6)?.clamp(10, 120) as usize,
+                video_audio: r.get::<_, i64>(7)? != 0,
+                visual_docs: r.get::<_, i64>(8)? != 0,
+                no_ignore: r.get::<_, i64>(9)? != 0,
+                hidden: r.get::<_, i64>(10)? != 0,
+                include_secrets: r.get::<_, i64>(11)? != 0,
+                prune: r.get::<_, i64>(12)? != 0,
+                added_at: r.get(13)?,
             })
         })?;
         let mut out = Vec::new();
@@ -778,6 +809,7 @@ impl Db {
             chunks_by_kind,
             api_key_source,
             api_key_masked,
+            detected_tools: crate::config::detect_external_tools(),
         })
     }
 }
@@ -814,6 +846,7 @@ pub fn status_report_or_empty(
             chunks_by_kind: BTreeMap::new(),
             api_key_source,
             api_key_masked,
+            detected_tools: crate::config::detect_external_tools(),
         });
     }
 
@@ -882,6 +915,53 @@ fn normalize_user_path(path: &Path) -> String {
         .to_string()
 }
 
+fn migrate_schema(conn: &Connection) -> Result<()> {
+    ensure_column(conn, "chunks", "time_start_secs", "INTEGER")?;
+    ensure_column(conn, "chunks", "time_end_secs", "INTEGER")?;
+    ensure_column(
+        conn,
+        "watch_roots",
+        "max_media_bytes",
+        "INTEGER NOT NULL DEFAULT 2147483648",
+    )?;
+    ensure_column(
+        conn,
+        "watch_roots",
+        "audio_secs",
+        "INTEGER NOT NULL DEFAULT 120",
+    )?;
+    ensure_column(
+        conn,
+        "watch_roots",
+        "video_secs",
+        "INTEGER NOT NULL DEFAULT 60",
+    )?;
+    ensure_column(
+        conn,
+        "watch_roots",
+        "video_audio",
+        "INTEGER NOT NULL DEFAULT 1",
+    )?;
+    ensure_column(
+        conn,
+        "watch_roots",
+        "visual_docs",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, col: &str, col_def: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let existing: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if !existing.iter().any(|c| c == col) {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}"), [])?;
+    }
+    Ok(())
+}
+
 fn read_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
     let val = conn
         .query_row(
@@ -912,7 +992,7 @@ fn unix_now_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ChunkPayload;
+    use crate::types::{ChunkPayload, TokenEstimate};
     use tempfile::TempDir;
 
     fn sample_file(path: &Path, rel: &str, root: &str) -> DiscoveredFile {
@@ -936,10 +1016,12 @@ mod tests {
             line_end: Some(1),
             page_start: None,
             page_end: None,
+            time_start_secs: None,
+            time_end_secs: None,
             fts_content: text.to_string(),
             payload: ChunkPayload::Text(text.to_string()),
             estimated_tokens: 3,
-            estimated_visual_tokens: 0,
+            token_estimate: TokenEstimate::text_only(3),
         }
     }
 
@@ -1044,6 +1126,11 @@ mod tests {
             pdf_pages: 4,
             kinds: vec![FileKind::Pdf, FileKind::Text],
             max_file_bytes: 1024 * 1024,
+            max_media_bytes: 512 * 1024 * 1024,
+            audio_secs: 90,
+            video_secs: 45,
+            video_audio: false,
+            visual_docs: true,
             no_ignore: false,
             hidden: false,
             include_secrets: false,
@@ -1051,8 +1138,14 @@ mod tests {
             added_at: 100,
         };
         db.upsert_watch_root(&watch).unwrap();
-        assert_eq!(db.list_watch_roots().unwrap().len(), 1);
-        assert_eq!(db.list_watch_roots().unwrap()[0].pdf_pages, 4);
+        let roots = db.list_watch_roots().unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].pdf_pages, 4);
+        assert_eq!(roots[0].max_media_bytes, 512 * 1024 * 1024);
+        assert_eq!(roots[0].audio_secs, 90);
+        assert_eq!(roots[0].video_secs, 45);
+        assert!(!roots[0].video_audio);
+        assert!(roots[0].visual_docs);
 
         db.set_daemon_states(&[("state", "idle"), ("rpm_limit", "90")])
             .unwrap();
@@ -1061,5 +1154,81 @@ mod tests {
 
         assert_eq!(db.remove_watch_roots(&[dir.path().to_path_buf()], false).unwrap(), 1);
         assert!(db.list_watch_roots().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrates_v1_schema_additively() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy.db");
+
+        // Create a v1 database without time_start_secs/time_end_secs or media watch_roots columns.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('schema_version', '1'), ('model', 'gemini-embedding-2'), ('dimensions', '128'), ('total_tokens', '0');
+                 CREATE TABLE roots (path TEXT PRIMARY KEY, last_indexed_at INTEGER NOT NULL);
+                 CREATE TABLE files (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     path TEXT NOT NULL UNIQUE,
+                     rel_path TEXT NOT NULL,
+                     root_path TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     ext TEXT NOT NULL,
+                     size_bytes INTEGER NOT NULL,
+                     mtime_ns INTEGER NOT NULL,
+                     content_hash TEXT NOT NULL,
+                     indexed_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE chunks (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                     chunk_index INTEGER NOT NULL,
+                     chunk_hash TEXT NOT NULL,
+                     locator TEXT NOT NULL,
+                     line_start INTEGER,
+                     line_end INTEGER,
+                     page_start INTEGER,
+                     page_end INTEGER,
+                     content TEXT NOT NULL,
+                     embedding BLOB NOT NULL,
+                     UNIQUE(file_id, chunk_index)
+                 );
+                 CREATE VIRTUAL TABLE chunks_fts USING fts5(rel_path, content, tokenize = 'unicode61 tokenchars ''_''');
+                 CREATE TABLE watch_roots (
+                     path TEXT PRIMARY KEY,
+                     pdf_pages INTEGER NOT NULL DEFAULT 1,
+                     kinds_json TEXT NOT NULL,
+                     max_file_bytes INTEGER NOT NULL,
+                     no_ignore INTEGER NOT NULL DEFAULT 0,
+                     hidden INTEGER NOT NULL DEFAULT 0,
+                     include_secrets INTEGER NOT NULL DEFAULT 0,
+                     prune INTEGER NOT NULL DEFAULT 1,
+                     added_at INTEGER NOT NULL
+                 );
+                 INSERT INTO watch_roots VALUES ('/tmp/docs', 2, '[\"pdf\"]', 20971520, 0, 0, 0, 1, 123);",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&db_path, None, None).unwrap();
+        let roots = db.list_watch_roots().unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].path, "/tmp/docs");
+        assert_eq!(roots[0].audio_secs, 120);
+        assert_eq!(roots[0].video_secs, 60);
+        assert!(roots[0].video_audio);
+        assert!(!roots[0].visual_docs);
+
+        // Verify time_start_secs / time_end_secs columns exist on chunks
+        let count: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE time_start_secs IS NULL AND time_end_secs IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }

@@ -112,15 +112,15 @@ impl GeminiClient {
         self.send_embed(&body, false).await
     }
 
-    /// Generates an embedding for a text, image, or multimodal search query.
+    /// Generates an embedding for a text, image, audio, video, or multimodal search query.
     pub async fn embed_query(
         &self,
         query: Option<&str>,
-        image: Option<(&str, &[u8])>,
+        media: &[(String, Vec<u8>)],
         kinds_filter: &[FileKind],
     ) -> Result<EmbedResult> {
         let clean_query = query.map(str::trim).filter(|s| !s.is_empty());
-        if clean_query.is_none() && image.is_none() {
+        if clean_query.is_none() && media.is_empty() {
             return Err(GemseekError::InvalidConfig(
                 "Search query cannot be empty".to_string(),
             ));
@@ -129,10 +129,10 @@ impl GeminiClient {
         let mut parts = Vec::new();
         let mut task_type = None;
 
-        if let Some((mime_type, data)) = image {
+        if !media.is_empty() {
             if !self.is_embedding_2() {
                 return Err(GemseekError::InvalidConfig(format!(
-                    "Multimodal image search requires `gemini-embedding-2`, not `{}`.",
+                    "Multimodal media search requires `gemini-embedding-2`, not `{}`.",
                     self.model
                 )));
             }
@@ -141,12 +141,14 @@ impl GeminiClient {
                     text: q.to_string(),
                 });
             }
-            parts.push(ApiPart::InlineData {
-                inline_data: ApiInlineData {
-                    mime_type,
-                    data: BASE64_STANDARD.encode(data),
-                },
-            });
+            for (mime_type, data) in media {
+                parts.push(ApiPart::InlineData {
+                    inline_data: ApiInlineData {
+                        mime_type: mime_type.as_str(),
+                        data: BASE64_STANDARD.encode(data),
+                    },
+                });
+            }
         } else if let Some(q) = clean_query {
             let formatted = format_query_text(&self.model, q, kinds_filter);
             if !self.is_embedding_2() {

@@ -5,7 +5,9 @@ use std::path::Path;
 
 use rusqlite::types::Value;
 
+use crate::chunker::audio::prepare_audio_bytes;
 use crate::chunker::image::prepare_image_bytes;
+use crate::chunker::video::prepare_video_bytes;
 use crate::db::{Db, dot_product_blob, escape_like_prefix};
 use crate::error::{GemseekError, Result};
 use crate::gemini::GeminiClient;
@@ -20,6 +22,8 @@ const WEIGHT_FTS: f32 = 0.7;
 pub struct SearchOptions {
     pub query: Option<String>,
     pub image_path: Option<std::path::PathBuf>,
+    pub audio_path: Option<std::path::PathBuf>,
+    pub video_path: Option<std::path::PathBuf>,
     pub mode: SearchMode,
     pub kinds: Vec<FileKind>,
     pub path_prefix: Option<String>,
@@ -41,6 +45,8 @@ struct ChunkRow {
     line_end: Option<usize>,
     page_start: Option<usize>,
     page_end: Option<usize>,
+    time_start_secs: Option<u64>,
+    time_end_secs: Option<u64>,
     content: String,
 }
 
@@ -64,15 +70,19 @@ pub async fn run_search(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    if clean_query.is_none() && opts.image_path.is_none() {
+    let has_media =
+        opts.image_path.is_some() || opts.audio_path.is_some() || opts.video_path.is_some();
+
+    if clean_query.is_none() && !has_media {
         return Err(GemseekError::InvalidConfig(
-            "Provide a search query or `--image <PATH>`.".to_string(),
+            "Provide a search query or `--image` / `--audio` / `--video`.".to_string(),
         ));
     }
 
-    if opts.mode == SearchMode::Keyword && opts.image_path.is_some() {
+    if opts.mode == SearchMode::Keyword && has_media {
         return Err(GemseekError::InvalidConfig(
-            "`--image` cannot be used with `--mode keyword`.".to_string(),
+            "`--image`, `--audio`, and `--video` cannot be used with `--mode keyword`."
+                .to_string(),
         ));
     }
 
@@ -80,7 +90,7 @@ pub async fn run_search(
         SearchMode::Keyword => SearchMode::Keyword,
         SearchMode::Vector => SearchMode::Vector,
         SearchMode::Hybrid => {
-            if opts.image_path.is_some() && clean_query.is_none() {
+            if has_media && clean_query.is_none() {
                 SearchMode::Vector
             } else {
                 SearchMode::Hybrid
@@ -90,14 +100,18 @@ pub async fn run_search(
 
     let query_vec = if matches!(effective_mode, SearchMode::Vector | SearchMode::Hybrid) {
         let gemini = client.ok_or(GemseekError::MissingApiKey)?;
-        let image_data = if let Some(img_path) = &opts.image_path {
-            Some(prepare_image_bytes(img_path)?)
-        } else {
-            None
-        };
-        let image_ref = image_data.as_ref().map(|(m, d)| (m.as_str(), d.as_slice()));
+        let mut media_parts = Vec::new();
+        if let Some(img_path) = &opts.image_path {
+            media_parts.push(prepare_image_bytes(img_path)?);
+        }
+        if let Some(aud_path) = &opts.audio_path {
+            media_parts.push(prepare_audio_bytes(aud_path)?);
+        }
+        if let Some(vid_path) = &opts.video_path {
+            media_parts.push(prepare_video_bytes(vid_path)?);
+        }
         let res = gemini
-            .embed_query(clean_query, image_ref, &opts.kinds)
+            .embed_query(clean_query, &media_parts, &opts.kinds)
             .await?;
         Some(res.values)
     } else {
@@ -285,7 +299,8 @@ fn vector_leg(
 
     let sql = format!(
         "SELECT c.id, c.file_id, f.path, f.rel_path, f.kind, c.locator,
-                c.line_start, c.line_end, c.page_start, c.page_end, c.content, c.embedding
+                c.line_start, c.line_end, c.page_start, c.page_end,
+                c.time_start_secs, c.time_end_secs, c.content, c.embedding
          FROM chunks c
          JOIN files f ON f.id = c.file_id
          WHERE 1=1{filter_sql}"
@@ -295,7 +310,7 @@ fn vector_leg(
     let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
         let kind_str: String = r.get(4)?;
         let kind = kind_str.parse::<FileKind>().unwrap_or(FileKind::Text);
-        let blob: Vec<u8> = r.get(11)?;
+        let blob: Vec<u8> = r.get(13)?;
         let row = ChunkRow {
             chunk_id: r.get(0)?,
             file_id: r.get(1)?,
@@ -307,7 +322,9 @@ fn vector_leg(
             line_end: r.get::<_, Option<i64>>(7)?.map(|v| v as usize),
             page_start: r.get::<_, Option<i64>>(8)?.map(|v| v as usize),
             page_end: r.get::<_, Option<i64>>(9)?.map(|v| v as usize),
-            content: r.get(10)?,
+            time_start_secs: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+            time_end_secs: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),
+            content: r.get(12)?,
         };
         Ok((row, blob))
     })?;
@@ -339,7 +356,8 @@ fn fts_leg(
 
     let sql = format!(
         "SELECT c.id, c.file_id, f.path, f.rel_path, f.kind, c.locator,
-                c.line_start, c.line_end, c.page_start, c.page_end, c.content,
+                c.line_start, c.line_end, c.page_start, c.page_end,
+                c.time_start_secs, c.time_end_secs, c.content,
                 bm25(chunks_fts, 2.0, 1.0) AS rank_score
          FROM chunks_fts
          JOIN chunks c ON c.id = chunks_fts.rowid
@@ -364,7 +382,9 @@ fn fts_leg(
             line_end: r.get::<_, Option<i64>>(7)?.map(|v| v as usize),
             page_start: r.get::<_, Option<i64>>(8)?.map(|v| v as usize),
             page_end: r.get::<_, Option<i64>>(9)?.map(|v| v as usize),
-            content: r.get(10)?,
+            time_start_secs: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+            time_end_secs: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),
+            content: r.get(12)?,
         })
     })?;
 
@@ -452,6 +472,8 @@ fn build_hit(cand: ScoredCandidate, matching_chunks: usize, query: Option<&str>)
         line_end: cand.row.line_end,
         page_start: cand.row.page_start,
         page_end: cand.row.page_end,
+        time_start_secs: cand.row.time_start_secs,
+        time_end_secs: cand.row.time_end_secs,
         snippet,
         score: cand.score,
         vector_score: cand.vector_score,
@@ -508,7 +530,7 @@ fn make_snippet(content: &str, query: Option<&str>) -> String {
 mod tests {
     use super::*;
     use crate::ignore::DiscoveredFile;
-    use crate::types::{ChunkDraft, ChunkPayload};
+    use crate::types::{ChunkDraft, ChunkPayload, TokenEstimate};
     use std::path::PathBuf;
     use tempfile::TempDir;
 
@@ -558,10 +580,12 @@ mod tests {
             line_end: Some(5),
             page_start: None,
             page_end: None,
+            time_start_secs: None,
+            time_end_secs: None,
             fts_content: "sourdough bread fermentation starter".to_string(),
             payload: ChunkPayload::Text("sourdough bread fermentation starter".to_string()),
             estimated_tokens: 5,
-            estimated_visual_tokens: 0,
+            token_estimate: TokenEstimate::text_only(5),
         };
         let c1_b = ChunkDraft {
             chunk_index: 1,
@@ -571,10 +595,12 @@ mod tests {
             line_end: Some(10),
             page_start: None,
             page_end: None,
+            time_start_secs: None,
+            time_end_secs: None,
             fts_content: "sourdough baking oven temperature".to_string(),
             payload: ChunkPayload::Text("sourdough baking oven temperature".to_string()),
             estimated_tokens: 5,
-            estimated_visual_tokens: 0,
+            token_estimate: TokenEstimate::text_only(5),
         };
         let c2 = ChunkDraft {
             chunk_index: 0,
@@ -584,10 +610,12 @@ mod tests {
             line_end: Some(3),
             page_start: None,
             page_end: None,
+            time_start_secs: None,
+            time_end_secs: None,
             fts_content: "fn verify_jwt_token() {}".to_string(),
             payload: ChunkPayload::Text("fn verify_jwt_token() {}".to_string()),
             estimated_tokens: 5,
-            estimated_visual_tokens: 0,
+            token_estimate: TokenEstimate::text_only(5),
         };
 
         db.upsert_file_chunks(
@@ -602,6 +630,8 @@ mod tests {
         let opts = SearchOptions {
             query: Some("sourdough".to_string()),
             image_path: None,
+            audio_path: None,
+            video_path: None,
             mode: SearchMode::Hybrid,
             kinds: vec![],
             path_prefix: None,

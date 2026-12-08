@@ -15,8 +15,9 @@ use gemseek::cli::{
     SearchArgs, StatusArgs,
 };
 use gemseek::config::{
-    MAX_PDF_PAGES_PER_CHUNK, clear_stored_api_key, daemon_log_path, default_config_path,
-    default_db_path, mask_key, resolve_api_key, save_stored_api_key,
+    MAX_AUDIO_CHUNK_SECS, MAX_PDF_PAGES_PER_CHUNK, MAX_VIDEO_CHUNK_SECS, clear_stored_api_key,
+    daemon_log_path, default_config_path, default_db_path, mask_key, resolve_api_key,
+    save_stored_api_key,
 };
 use gemseek::daemon::{
     DaemonRunOverrides, DaemonRuntimeConfig, SpawnOutcome, daemon_status,
@@ -95,7 +96,18 @@ async fn dispatch(cli: Cli) -> Result<()> {
     }
 }
 
-fn validate_filter(filter: &FilterArgs) -> Result<(HashSet<FileKind>, u64, usize)> {
+struct ValidatedFilter {
+    allowed_kinds: HashSet<FileKind>,
+    max_file_bytes: u64,
+    max_media_bytes: u64,
+    pdf_pages: usize,
+    audio_secs: usize,
+    video_secs: usize,
+    video_audio: bool,
+    visual_docs: bool,
+}
+
+fn validate_filter(filter: &FilterArgs) -> Result<ValidatedFilter> {
     if filter.max_size == 0 {
         return Err(GemseekError::InvalidConfig(
             "`--max-size` must be at least 1 MB".to_string(),
@@ -106,27 +118,51 @@ fn validate_filter(filter: &FilterArgs) -> Result<(HashSet<FileKind>, u64, usize
             "`--pdf-pages` must be between 1 and {MAX_PDF_PAGES_PER_CHUNK}"
         )));
     }
+    if !(10..=MAX_AUDIO_CHUNK_SECS).contains(&filter.audio_secs) {
+        return Err(GemseekError::InvalidConfig(format!(
+            "`--audio-secs` must be between 10 and {MAX_AUDIO_CHUNK_SECS}"
+        )));
+    }
+    if !(10..=MAX_VIDEO_CHUNK_SECS).contains(&filter.video_secs) {
+        return Err(GemseekError::InvalidConfig(format!(
+            "`--video-secs` must be between 10 and {MAX_VIDEO_CHUNK_SECS}"
+        )));
+    }
     let mut allowed_kinds: HashSet<FileKind> = if filter.kinds.is_empty() {
         FileKind::ALL.into_iter().collect()
     } else {
         filter.kinds.iter().copied().collect()
     };
+    if filter.no_docs {
+        allowed_kinds.remove(&FileKind::Doc);
+    }
     if filter.no_images {
         allowed_kinds.remove(&FileKind::Image);
     }
     if filter.no_pdf {
         allowed_kinds.remove(&FileKind::Pdf);
     }
+    if filter.no_audio {
+        allowed_kinds.remove(&FileKind::Audio);
+    }
+    if filter.no_video {
+        allowed_kinds.remove(&FileKind::Video);
+    }
     if allowed_kinds.is_empty() {
         return Err(GemseekError::InvalidConfig(
             "No file kinds enabled after applying filters".to_string(),
         ));
     }
-    Ok((
+    Ok(ValidatedFilter {
         allowed_kinds,
-        filter.max_size.saturating_mul(1024 * 1024),
-        filter.pdf_pages,
-    ))
+        max_file_bytes: filter.max_size.saturating_mul(1024 * 1024),
+        max_media_bytes: filter.max_media_size.saturating_mul(1024 * 1024),
+        pdf_pages: filter.pdf_pages,
+        audio_secs: filter.audio_secs,
+        video_secs: filter.video_secs,
+        video_audio: !filter.no_video_audio,
+        visual_docs: filter.visual_docs,
+    })
 }
 
 fn resolve_rate_limit(r: &RateLimitArgs) -> RateLimitConfig {
@@ -146,10 +182,10 @@ fn register_watch_roots(
     paths: &[PathBuf],
     filter: &FilterArgs,
 ) -> Result<Vec<WatchRootConfig>> {
-    let (allowed_kinds, max_file_bytes, pdf_pages) = validate_filter(filter)?;
+    let vf = validate_filter(filter)?;
     let mut kinds: Vec<FileKind> = FileKind::ALL
         .into_iter()
-        .filter(|k| allowed_kinds.contains(k))
+        .filter(|k| vf.allowed_kinds.contains(k))
         .collect();
     if kinds.is_empty() {
         kinds = FileKind::ALL.to_vec();
@@ -166,9 +202,14 @@ fn register_watch_roots(
         })?;
         let cfg = WatchRootConfig {
             path: canon.to_string_lossy().to_string(),
-            pdf_pages,
+            pdf_pages: vf.pdf_pages,
             kinds: kinds.clone(),
-            max_file_bytes,
+            max_file_bytes: vf.max_file_bytes,
+            max_media_bytes: vf.max_media_bytes,
+            audio_secs: vf.audio_secs,
+            video_secs: vf.video_secs,
+            video_audio: vf.video_audio,
+            visual_docs: vf.visual_docs,
             no_ignore: filter.no_ignore,
             hidden: filter.hidden,
             include_secrets: filter.include_secrets,
@@ -200,7 +241,7 @@ async fn cmd_index(
         ));
     }
 
-    let (allowed_kinds, max_file_bytes, pdf_pages) = validate_filter(&args.filter)?;
+    let vf = validate_filter(&args.filter)?;
     let rate_limit = resolve_rate_limit(&args.rate);
 
     if args.background {
@@ -232,14 +273,19 @@ async fn cmd_index(
 
     let idx_opts = IndexOptions {
         walk: WalkOptions {
-            allowed_kinds,
-            max_file_bytes,
+            allowed_kinds: vf.allowed_kinds,
+            max_file_bytes: vf.max_file_bytes,
+            max_media_bytes: vf.max_media_bytes,
             no_ignore: args.filter.no_ignore,
             hidden: args.filter.hidden,
             include_secrets: args.filter.include_secrets,
             active_db_path: Some(db_path.to_path_buf()),
         },
-        pdf_pages_per_chunk: pdf_pages,
+        pdf_pages_per_chunk: vf.pdf_pages,
+        audio_chunk_secs: vf.audio_secs,
+        video_chunk_secs: vf.video_secs,
+        video_audio: vf.video_audio,
+        visual_docs: vf.visual_docs,
         concurrency: args.concurrency,
         prune: !args.filter.no_prune,
         force: args.force,
@@ -395,14 +441,17 @@ async fn cmd_search(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    if clean_query.is_none() && args.image.is_none() {
+    let has_media = args.image.is_some() || args.audio.is_some() || args.video.is_some();
+
+    if clean_query.is_none() && !has_media {
         return Err(GemseekError::InvalidConfig(
-            "Provide a search query or `--image <PATH>`.".to_string(),
+            "Provide a search query or `--image` / `--audio` / `--video`.".to_string(),
         ));
     }
-    if args.mode == SearchMode::Keyword && args.image.is_some() {
+    if args.mode == SearchMode::Keyword && has_media {
         return Err(GemseekError::InvalidConfig(
-            "`--image` cannot be used with `--mode keyword`.".to_string(),
+            "`--image`, `--audio`, and `--video` cannot be used with `--mode keyword`."
+                .to_string(),
         ));
     }
 
@@ -422,6 +471,8 @@ async fn cmd_search(
     let opts = SearchOptions {
         query: args.query,
         image_path: args.image,
+        audio_path: args.audio,
+        video_path: args.video,
         mode: args.mode,
         kinds: args.kinds,
         path_prefix: args.path,
@@ -870,6 +921,12 @@ fn print_status_human(r: &StatusReport) {
         Some(m) => println!("API key:        {} ({})", m, r.api_key_source),
         None => println!("API key:        not configured"),
     }
+    let tools_str = if r.detected_tools.is_empty() {
+        "none".to_string()
+    } else {
+        r.detected_tools.join(", ")
+    };
+    println!("Tools:          {tools_str}");
     println!();
     println!("Indexed files by kind:");
     for kind in FileKind::ALL {

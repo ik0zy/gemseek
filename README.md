@@ -2,7 +2,14 @@
 
 Lightweight multimodal local file semantic search powered by Google's **Gemini Embedding API** (`gemini-embedding-2`) and local **SQLite** (cosine similarity + FTS5 hybrid search).
 
-- **Multimodal in one shared vector space:** text, source code, PDFs (split into configurable 1–6 page chunks with OCR + visual page understanding), and images (PNG, JPEG, WebP, GIF, BMP, TIFF).
+- **Universal multimodal in one shared vector space:**
+  - **Text & rich text:** `.txt`, `.md`, `.rst`, `.org`, `.tex`, `.json`, `.yaml`, `.toml`, `.csv`, `.tsv`, `.log`, `.ipynb` (Jupyter notebooks), `.srt`/`.vtt`/`.ass` (subtitles), `.eml`/`.mhtml` (emails), `.html`, `.xml`, with UTF-8 / UTF-16 / Windows-1252 decoding.
+  - **Source code:** Rust, Python, JS/TS, Go, C/C++, Java, Kotlin, Swift, Zig, Shell, SQL, Nix, Dockerfile, Makefile, and 50+ more.
+  - **Office, presentations, spreadsheets & ebooks (`doc`):** `.pptx`, `.pptm`, `.ppsx`, `.potx`, `.ppt`, `.docx`, `.docm`, `.dotx`, `.doc`, `.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`, `.odt`, `.odp`, `.rtf`, `.epub`, `.fb2`, `.pages`, `.numbers` (pure-Rust extractors built in; optional LibreOffice `soffice` for legacy `.ppt`/`.doc` and `--visual-docs` slide rendering).
+  - **PDFs (`pdf`):** split into configurable 1–6 page chunks with text + visual page understanding.
+  - **Images (`image`):** `.png`, `.jpg`, `.webp`, `.gif`, `.bmp`, `.tiff`, `.ico`, `.qoi`, `.tga`, `.pnm`, plus `.heic`/`.heif`/`.avif`/`.jxl`/`.svg` (via optional `heif-convert` / `magick` / `ffmpeg`).
+  - **Audio (`audio`):** `.mp3`, `.flac`, `.wav`, `.m4a`, `.aac`, `.ogg`, `.opus`, `.wma`, `.aiff`, `.alac`, `.ape`, `.wv`, `.mka`, `.amr`, `.ac3`, `.dts`, `.mid` (streamed & chunked via `ffmpeg`/`ffprobe`, default 120s chunks with 5s overlap).
+  - **Video (`video`):** `.mkv`, `.mp4`, `.mov`, `.webm`, `.avi`, `.m4v`, `.wmv`, `.flv`, `.mpg`, `.mpeg`, `.m2ts`, `.mts`, `.vob`, `.ogv`, `.3gp`, `.rmvb` (downscaled H.264 visual clips + separate audio-track embeddings + embedded subtitle FTS5 indexing via `ffmpeg`/`ffprobe`).
 - **Light footprint:** no local ML model weights or GPU required; compiled as a single Rust binary backed by a reusable library crate (`gemseek`) for future desktop/Tauri or MCP integrations.
 - **Resumable & rate-limit aware:** saves every embedded chunk immediately to SQLite (`pending_embeddings`), parses Gemini HTTP 429 `RetryInfo` / `"Please retry in Xs"` delays, and paces requests within free-tier quotas by default (`90 RPM`, `27K TPM`, `950 RPD`).
 - **Continuous background daemon:** watch large folders (like `~/Documents`) over days or weeks — automatically pausing when limits hit, waking when limits or midnight Pacific Time RPD reset, and picking up new/edited/renamed/deleted files.
@@ -57,8 +64,10 @@ gemseek index ./my-folder --dry-run
 ```bash
 gemseek index                      # current directory & subfolders (.)
 gemseek index --pdf-pages 4        # faster & fewer RPD calls on large PDFs
-gemseek index ./notes ./src ./papers
-gemseek index ./docs --no-images --pdf-pages 1
+gemseek index ./notes ./src ./papers ./lectures
+gemseek index ./docs --no-images --no-video --pdf-pages 1
+gemseek index ./slides --visual-docs   # render PPTX/DOCX via LibreOffice for visual slide search
+gemseek index ./media --audio-secs 120 --video-secs 60 --max-media-size 4096
 gemseek index ./project --unlimited --json
 ```
 
@@ -92,13 +101,18 @@ gemseek daemon uninstall-service
 # Hybrid (semantic vector + FTS5 keyword)
 gemseek search "fermenting sourdough starter"
 
-# Filter to code / PDFs / images / paths / extensions
+# Filter to code / docs / PDFs / images / audio / video / paths / extensions
 gemseek search "verify bearer token expiration" --kind code
+gemseek search "quarterly revenue forecast" --kind doc
 gemseek search "ocean floor volcanic vents" --kind pdf -n 5
 gemseek search "sunset over mountains" --kind image
+gemseek search "piano melody in minor key" --kind audio
+gemseek search "whiteboard architecture diagram" --kind video
 
-# Image-to-image or multimodal query
+# Cross-modal search by image, audio, or video clip
 gemseek search --image ./query.png --kind image
+gemseek search --audio ./sample.flac --kind audio
+gemseek search --video ./clip.mkv --kind video
 gemseek search "similar diagram with dark background" --image ./sketch.png
 
 # 100% offline keyword search (no API key or network needed)
@@ -122,4 +136,7 @@ gemseek auth clear
 - **Cloud embedding:** chunks of indexed files and search queries (except `--mode keyword`) are sent to the Gemini API (`generativelanguage.googleapis.com/v1`) to compute embeddings. Vectors and metadata stay on your machine in SQLite (`~/.local/share/gemseek/index.db` by default).
 - **Free tier vs. paid tier:** Google AI Studio free-tier inputs may be used by Google to improve its products. For private or sensitive files, use a paid-tier project.
 - **Default secret guard:** `.gitignore`/`.ignore` rules are respected (even outside git repos), noisy build/dependency dirs (`node_modules`, `target`, `.git`, `.venv`, etc.) are skipped, and common credential files (`.env`, `.env.*` except `.env.example`/`.sample`/`.template`, `id_rsa`, `*.pem`, `*.key`, `credentials.json`, `service-account*.json`, etc.) are excluded unless `--include-secrets` is passed.
-- **PDF & image limits:** Gemini Embedding 2 handles up to 6 PDF pages per request (`--pdf-pages 1..=6`; 1 page gives finest granularity, 3–4 saves RPD quota on large books). Non-PNG/JPEG images or images wider/taller than `2048px` are transcoded/downscaled in memory before sending.
+- **PDF, image, audio & video limits:**
+  - **PDFs:** Gemini Embedding 2 handles up to 6 PDF pages per request (`--pdf-pages 1..=6`; 1 page gives finest granularity, 3–4 saves RPD quota on large books).
+  - **Images:** Non-PNG/JPEG images or images wider/taller than `2048px` are transcoded/downscaled in memory before sending; `.heic`/`.avif`/`.svg` use `heif-convert`, `magick`, or `ffmpeg` if installed.
+  - **Audio & Video:** Requires `ffmpeg` and `ffprobe` in `PATH` (`gemseek status` shows detected tools). Audio is chunked up to 180s (`--audio-secs`, default 120s); video visual clips are chunked up to 120s (`--video-secs`, default 60s) at `<=720p` and `<=32` frames. Because Gemini's video encoder ignores audio tracks inside videos, `gemseek` also embeds the audio track separately (disable with `--no-video-audio`) and indexes embedded subtitles into FTS5. Use `--max-media-size <MB>` (default `2048`, `0` = unlimited) to control the media size cap.

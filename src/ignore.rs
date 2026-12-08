@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
@@ -24,12 +25,23 @@ const IGNORED_DIRS: &[&str] = &[
     ".pytest_cache",
 ];
 
+const DOC_EXTENSIONS: &[&str] = &[
+    "docx", "doc", "docm", "dotx", "dot", "pptx", "ppt", "pptm", "pps", "ppsx", "potx", "pot",
+    "xlsx", "xls", "xlsm", "xlsb", "xla", "xlam", "odt", "ott", "odp", "otp", "ods", "ots", "rtf",
+    "epub", "fb2", "pages", "key", "numbers",
+];
+
 const CODE_EXTENSIONS: &[&str] = &[
-    "rs", "py", "pyi", "js", "mjs", "cjs", "ts", "tsx", "jsx", "go", "java", "kt", "kts", "swift",
-    "c", "h", "cc", "cpp", "cxx", "hpp", "cs", "rb", "php", "lua", "zig", "nim", "ex", "exs",
-    "erl", "hs", "ml", "mli", "scala", "clj", "cljs", "r", "dart", "sh", "bash", "zsh", "fish",
-    "ps1", "sql", "graphql", "gql", "proto", "tf", "tfvars", "nix", "vue", "svelte", "astro",
-    "html", "htm", "css", "scss", "sass", "less", "gradle", "groovy", "asm", "s", "sol",
+    "rs", "py", "pyi", "ipynb", "js", "mjs", "cjs", "ts", "tsx", "jsx", "go", "java", "kt", "kts",
+    "swift", "c", "h", "cc", "cpp", "cxx", "hpp", "cs", "rb", "php", "lua", "zig", "nim", "ex",
+    "exs", "erl", "hrl", "hs", "ml", "mli", "scala", "clj", "cljs", "edn", "r", "dart", "sh",
+    "bash", "zsh", "fish", "ps1", "sql", "graphql", "gql", "proto", "tf", "tfvars", "hcl", "nix",
+    "vue", "svelte", "astro", "html", "htm", "css", "scss", "sass", "less", "gradle", "groovy",
+    "asm", "s", "sol", "awk", "sed", "bat", "cmd", "vbs", "f90", "f95", "for", "cob", "pas", "pl",
+    "pm", "tcl", "v", "sv", "vhd", "vhdl", "wgsl", "glsl", "hlsl", "metal", "cu", "cuh", "jl",
+    "el", "lisp", "scm", "rkt", "pro", "fs", "fsx", "csproj", "fsproj", "vb", "sbt", "bzl",
+    "meson", "ninja", "prisma", "thrift", "avsc", "fbs", "capnp", "just", "mk", "cue", "kdl",
+    "ron", "plist",
 ];
 
 const CODE_FILENAMES: &[&str] = &[
@@ -44,13 +56,61 @@ const CODE_FILENAMES: &[&str] = &[
 ];
 
 const TEXT_EXTENSIONS: &[&str] = &[
-    "md", "markdown", "mdx", "txt", "rst", "adoc", "org", "tex", "json", "jsonc", "jsonl", "yaml",
-    "yml", "toml", "ini", "cfg", "conf", "xml", "csv", "tsv", "log",
+    "md",
+    "markdown",
+    "mdx",
+    "txt",
+    "rst",
+    "adoc",
+    "org",
+    "tex",
+    "bib",
+    "sty",
+    "cls",
+    "json",
+    "jsonc",
+    "jsonl",
+    "yaml",
+    "yml",
+    "toml",
+    "ini",
+    "cfg",
+    "conf",
+    "properties",
+    "xml",
+    "csv",
+    "tsv",
+    "log",
+    "nfo",
+    "diff",
+    "patch",
+    "srt",
+    "vtt",
+    "ass",
+    "ssa",
+    "sub",
+    "eml",
+    "mbox",
+    "mhtml",
+    "mht",
 ];
 
 const TEXT_FILENAMES: &[&str] = &["readme", "license", "changelog", "authors", "notice"];
 
-const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff", "tif"];
+const IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff", "tif", "ico", "qoi", "tga", "ppm", "pgm",
+    "pbm", "pnm", "heic", "heif", "avif", "jxl", "svg",
+];
+
+const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "wav", "flac", "m4a", "aac", "ogg", "oga", "opus", "wma", "aiff", "aif", "aifc", "alac",
+    "amr", "ac3", "dts", "ape", "wv", "mka", "caf", "spx", "m4b", "m4r", "mp2", "ra", "au", "snd",
+];
+
+const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "mov", "webm", "avi", "flv", "wmv", "m4v", "mpg", "mpeg", "m2v", "ts", "m2ts",
+    "mts", "3gp", "3g2", "ogv", "vob", "rmvb", "rm", "asf", "f4v", "divx", "mxf", "nut",
+];
 
 const SECRET_EXACT_NAMES: &[&str] = &[
     "id_rsa",
@@ -76,6 +136,8 @@ const SECRET_EXTENSIONS: &[&str] = &[
 pub struct WalkOptions {
     pub allowed_kinds: HashSet<FileKind>,
     pub max_file_bytes: u64,
+    /// Separate size cap for Audio & Video files (`0` = unlimited).
+    pub max_media_bytes: u64,
     pub no_ignore: bool,
     pub hidden: bool,
     pub include_secrets: bool,
@@ -109,7 +171,7 @@ pub struct WalkResult {
     pub error_messages: Vec<(String, String)>,
 }
 
-/// Classifies a path into one of the supported v1 modalities.
+/// Classifies a path into one of the supported modalities.
 pub fn classify_path(path: &Path) -> Option<(FileKind, String)> {
     let file_name = path
         .file_name()
@@ -124,11 +186,21 @@ pub fn classify_path(path: &Path) -> Option<(FileKind, String)> {
     if ext == "pdf" {
         return Some((FileKind::Pdf, ext));
     }
+    if DOC_EXTENSIONS.contains(&ext.as_str()) {
+        return Some((FileKind::Doc, ext));
+    }
     if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
         return Some((FileKind::Image, ext));
     }
+    if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
+        return Some((FileKind::Audio, ext));
+    }
+    // Note: `.ts` is TypeScript (`Code`) unless explicitly renamed/checked; check Code before Video for `.ts`.
     if CODE_EXTENSIONS.contains(&ext.as_str()) || CODE_FILENAMES.contains(&file_name.as_str()) {
         return Some((FileKind::Code, ext));
+    }
+    if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
+        return Some((FileKind::Video, ext));
     }
     if TEXT_EXTENSIONS.contains(&ext.as_str())
         || TEXT_FILENAMES.contains(&file_name.as_str())
@@ -330,7 +402,12 @@ pub fn walk_root(root: &Path, opts: &WalkOptions) -> Result<WalkResult> {
         };
 
         let size_bytes = meta.len();
-        if size_bytes > opts.max_file_bytes {
+        let size_cap = if kind.is_media() {
+            opts.max_media_bytes
+        } else {
+            opts.max_file_bytes
+        };
+        if size_cap > 0 && size_bytes > size_cap {
             result.skipped_too_large += 1;
             continue;
         }
@@ -363,6 +440,21 @@ pub fn walk_root(root: &Path, opts: &WalkOptions) -> Result<WalkResult> {
     Ok(result)
 }
 
+/// Computes a streaming blake3 hash over a file on disk using a 64 KB buffer (safe for multi-GB media).
+pub fn hash_file_streaming(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,6 +485,74 @@ mod tests {
         assert_eq!(
             classify_path(Path::new("photo.webp")),
             Some((FileKind::Image, "webp".to_string()))
+        );
+        assert_eq!(
+            classify_path(Path::new("photo.heic")),
+            Some((FileKind::Image, "heic".to_string()))
+        );
+        assert_eq!(
+            classify_path(Path::new("diagram.svg")),
+            Some((FileKind::Image, "svg".to_string()))
+        );
+        assert_eq!(
+            classify_path(Path::new("slides.pptx")),
+            Some((FileKind::Doc, "pptx".to_string()))
+        );
+        assert_eq!(
+            classify_path(Path::new("legacy.ppt")),
+            Some((FileKind::Doc, "ppt".to_string()))
+        );
+        assert_eq!(
+            classify_path(Path::new("report.docx")),
+            Some((FileKind::Doc, "docx".to_string()))
+        );
+        assert_eq!(
+            classify_path(Path::new("old.doc")),
+            Some((FileKind::Doc, "doc".to_string()))
+        );
+        assert_eq!(
+            classify_path(Path::new("budget.xlsx")),
+            Some((FileKind::Doc, "xlsx".to_string()))
+        );
+        assert_eq!(
+            classify_path(Path::new("sheet.ods")),
+            Some((FileKind::Doc, "ods".to_string()))
+        );
+        assert_eq!(
+            classify_path(Path::new("book.epub")),
+            Some((FileKind::Doc, "epub".to_string()))
+        );
+        assert_eq!(
+            classify_path(Path::new("memo.rtf")),
+            Some((FileKind::Doc, "rtf".to_string()))
+        );
+        assert_eq!(
+            classify_path(Path::new("track.flac")),
+            Some((FileKind::Audio, "flac".to_string()))
+        );
+        assert_eq!(
+            classify_path(Path::new("podcast.mp3")),
+            Some((FileKind::Audio, "mp3".to_string()))
+        );
+        assert_eq!(
+            classify_path(Path::new("lecture.mkv")),
+            Some((FileKind::Video, "mkv".to_string()))
+        );
+        assert_eq!(
+            classify_path(Path::new("clip.mp4")),
+            Some((FileKind::Video, "mp4".to_string()))
+        );
+        assert_eq!(
+            classify_path(Path::new("notebook.ipynb")),
+            Some((FileKind::Code, "ipynb".to_string()))
+        );
+        assert_eq!(
+            classify_path(Path::new("captions.srt")),
+            Some((FileKind::Text, "srt".to_string()))
+        );
+        assert_eq!(
+            classify_path(Path::new("message.eml")),
+            Some((FileKind::Text, "eml".to_string()))
         );
         assert_eq!(classify_path(Path::new("archive.tar.gz")), None);
     }
@@ -434,6 +594,7 @@ mod tests {
         let opts = WalkOptions {
             allowed_kinds: FileKind::ALL.into_iter().collect(),
             max_file_bytes: 1024 * 1024,
+            max_media_bytes: 10 * 1024 * 1024,
             no_ignore: false,
             hidden: true,
             include_secrets: false,

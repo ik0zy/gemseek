@@ -1,14 +1,18 @@
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
+use std::process::Command;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, ImageReader};
 
-use crate::chunker::{ChunkOutcome, MAX_INLINE_BYTES, SkipReason, compute_chunk_hash};
+use crate::chunker::{
+    ChunkOutcome, MAX_INLINE_BYTES, SkipReason, TempDirGuard, compute_chunk_hash,
+};
+use crate::config::find_in_path;
 use crate::error::{GemseekError, Result};
-use crate::types::{ChunkDraft, ChunkPayload, FileKind};
+use crate::types::{ChunkDraft, ChunkPayload, FileKind, TokenEstimate};
 
 pub const MAX_EDGE: u32 = 2048;
 pub const PASSTHROUGH_BYTES: usize = 2 * 1024 * 1024;
@@ -22,17 +26,40 @@ struct PreparedImage {
     orig_height: u32,
 }
 
+fn needs_external_rasterizer(ext: &str) -> bool {
+    matches!(ext, "heic" | "heif" | "avif" | "jxl" | "svg")
+}
+
 /// Loads and transcodes/downscales an image file from disk for multimodal query or indexing.
 pub fn prepare_image_bytes(path: &Path) -> Result<(String, Vec<u8>)> {
-    let bytes = fs::read(path)?;
-    let prepared = prepare_image_from_mem(&bytes).map_err(|reason| match reason {
-        SkipReason::TooLarge(m) | SkipReason::ParseError(m) => GemseekError::InvalidConfig(m),
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let prepared = load_and_prepare_image(path, &ext).map_err(|reason| match reason {
+        SkipReason::TooLarge(m) | SkipReason::ParseError(m) | SkipReason::MissingTool(m) => {
+            GemseekError::InvalidConfig(m)
+        }
         other => GemseekError::InvalidConfig(other.to_string()),
     })?;
     Ok((prepared.mime_type, prepared.data))
 }
 
-/// Prepares an image file into a single normalized inline_data chunk.
+/// Prepares an image file on disk (including HEIC/HEIF/AVIF/JXL/SVG via external converters).
+pub fn chunk_image_path(
+    path: &Path,
+    ext: &str,
+    model: &str,
+    dimensions: usize,
+) -> ChunkOutcome {
+    let prepared = match load_and_prepare_image(path, ext) {
+        Ok(p) => p,
+        Err(reason) => return ChunkOutcome::Skipped(reason),
+    };
+    build_image_outcome(ext, prepared, model, dimensions)
+}
+
+/// Prepares in-memory image bytes into a single normalized inline_data chunk.
 pub fn chunk_image(ext: &str, bytes: &[u8], model: &str, dimensions: usize) -> ChunkOutcome {
     if bytes.is_empty() {
         return ChunkOutcome::Skipped(SkipReason::Empty);
@@ -42,7 +69,99 @@ pub fn chunk_image(ext: &str, bytes: &[u8], model: &str, dimensions: usize) -> C
         Ok(p) => p,
         Err(reason) => return ChunkOutcome::Skipped(reason),
     };
+    build_image_outcome(ext, prepared, model, dimensions)
+}
 
+fn load_and_prepare_image(path: &Path, ext: &str) -> std::result::Result<PreparedImage, SkipReason> {
+    if needs_external_rasterizer(ext) {
+        let converted = rasterize_with_external_tool(path, ext)?;
+        return prepare_image_from_mem(&converted);
+    }
+
+    let bytes = fs::read(path).map_err(|e| SkipReason::ParseError(format!("read failed: {e}")))?;
+    if bytes.is_empty() {
+        return Err(SkipReason::Empty);
+    }
+    match prepare_image_from_mem(&bytes) {
+        Ok(p) => Ok(p),
+        Err(orig_err) => {
+            // Fallback to external tool if image crate cannot decode an exotic variant.
+            if let Ok(converted) = rasterize_with_external_tool(path, ext) {
+                prepare_image_from_mem(&converted)
+            } else {
+                Err(orig_err)
+            }
+        }
+    }
+}
+
+fn rasterize_with_external_tool(
+    path: &Path,
+    ext: &str,
+) -> std::result::Result<Vec<u8>, SkipReason> {
+    let tmp = TempDirGuard::new("gemseek-img")
+        .map_err(|e| SkipReason::ParseError(format!("temp dir failed: {e}")))?;
+    let out_png = tmp.path().join("converted.png");
+
+    if matches!(ext, "heic" | "heif")
+        && let Some(heif) = find_in_path("heif-convert")
+        && Command::new(heif)
+            .arg("-q")
+            .arg("90")
+            .arg(path)
+            .arg(&out_png)
+            .output()
+            .is_ok_and(|o| o.status.success())
+        && out_png.exists()
+    {
+        return fs::read(&out_png)
+            .map_err(|e| SkipReason::ParseError(format!("failed reading converted image: {e}")));
+    }
+
+    if let Some(magick) = find_in_path("magick") {
+        let mut input_arg = path.as_os_str().to_os_string();
+        input_arg.push("[0]");
+        let ok = Command::new(magick)
+            .arg(&input_arg)
+            .arg("-auto-orient")
+            .arg("-resize")
+            .arg("2048x2048>")
+            .arg(&out_png)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if ok && out_png.exists() {
+            return fs::read(&out_png).map_err(|e| {
+                SkipReason::ParseError(format!("failed reading magick output: {e}"))
+            });
+        }
+    }
+
+    if let Some(ffmpeg) = find_in_path("ffmpeg") {
+        let ok = Command::new(ffmpeg)
+            .args(["-nostdin", "-v", "error", "-i"])
+            .arg(path)
+            .args(["-frames:v", "1", "-y"])
+            .arg(&out_png)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if ok && out_png.exists() {
+            return fs::read(&out_png).map_err(|e| {
+                SkipReason::ParseError(format!("failed reading ffmpeg output: {e}"))
+            });
+        }
+    }
+
+    Err(SkipReason::MissingTool(format!(
+        "format `.{ext}` requires `heif-convert`, `magick` (ImageMagick), or `ffmpeg`"
+    )))
+}
+
+fn build_image_outcome(
+    ext: &str,
+    prepared: PreparedImage,
+    model: &str,
+    dimensions: usize,
+) -> ChunkOutcome {
     let locator = format!("{}x{}", prepared.orig_width, prepared.orig_height);
     let ext_label = if ext.is_empty() { "img" } else { ext };
     let fts_content = format!(
@@ -64,10 +183,12 @@ pub fn chunk_image(ext: &str, bytes: &[u8], model: &str, dimensions: usize) -> C
             line_end: None,
             page_start: None,
             page_end: None,
+            time_start_secs: None,
+            time_end_secs: None,
             fts_content,
             payload,
             estimated_tokens: 258,
-            estimated_visual_tokens: 258,
+            token_estimate: TokenEstimate::image_only(258),
         }],
         warnings: Vec::new(),
     }
@@ -112,7 +233,9 @@ fn prepare_image_from_mem(bytes: &[u8]) -> std::result::Result<PreparedImage, Sk
     let orig_width = decoded.width();
     let orig_height = decoded.height();
     if orig_width == 0 || orig_height == 0 {
-        return Err(SkipReason::ParseError("image has zero dimension".to_string()));
+        return Err(SkipReason::ParseError(
+            "image has zero dimension".to_string(),
+        ));
     }
 
     let resized = if orig_width > MAX_EDGE || orig_height > MAX_EDGE {
@@ -123,7 +246,7 @@ fn prepare_image_from_mem(bytes: &[u8]) -> std::result::Result<PreparedImage, Sk
 
     let prefer_png = matches!(
         guessed_format,
-        Some(ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif)
+        Some(ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif | ImageFormat::Ico)
     ) && resized.color().has_alpha();
 
     if prefer_png

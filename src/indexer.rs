@@ -1,17 +1,18 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::stream::{FuturesUnordered, StreamExt};
 
-use crate::chunker::{ChunkOutcome, SkipReason, chunk_file};
+use crate::chunker::{
+    ChunkOutcome, ChunkerConfig, DryRunEstimate, SkipReason, chunk_file_path, dry_run_estimate_path,
+};
 use crate::config::estimate_chunk_cost_usd;
 use crate::db::Db;
 use crate::error::{GemseekError, Result};
 use crate::gemini::{EmbedResult, GeminiClient};
-use crate::ignore::{DiscoveredFile, WalkOptions, walk_root};
+use crate::ignore::{DiscoveredFile, WalkOptions, hash_file_streaming, walk_root};
 use crate::rate_limit::{
     AcquireResult, RateLimitConfig, RateLimiter, pacific_date_string, sleep_until_unix,
     unix_now_secs,
@@ -25,11 +26,27 @@ const MAX_FOREGROUND_429_RETRIES: usize = 30;
 pub struct IndexOptions {
     pub walk: WalkOptions,
     pub pdf_pages_per_chunk: usize,
+    pub audio_chunk_secs: usize,
+    pub video_chunk_secs: usize,
+    pub video_audio: bool,
+    pub visual_docs: bool,
     pub concurrency: usize,
     pub prune: bool,
     pub force: bool,
     pub rate_limit: RateLimitConfig,
     pub wait_for_daily_quota: bool,
+}
+
+fn build_chunker_config(db: &Db, opts: &IndexOptions) -> ChunkerConfig {
+    ChunkerConfig {
+        model: db.model().to_string(),
+        dimensions: db.dimensions(),
+        pdf_pages_per_chunk: opts.pdf_pages_per_chunk,
+        audio_chunk_secs: opts.audio_chunk_secs,
+        video_chunk_secs: opts.video_chunk_secs,
+        video_audio: opts.video_audio,
+        visual_docs: opts.visual_docs,
+    }
 }
 
 /// Progress notifications emitted during indexing so CLI or daemon layers can render progress.
@@ -110,6 +127,7 @@ pub fn dry_run_index(db: &Db, paths: &[PathBuf], opts: &IndexOptions) -> Result<
         roots.push(walked.files);
     }
 
+    let chunker_cfg = build_chunker_config(db, opts);
     let mut seen_hashes = HashSet::new();
 
     for files in roots {
@@ -126,8 +144,8 @@ pub fn dry_run_index(db: &Db, paths: &[PathBuf], opts: &IndexOptions) -> Result<
                 continue;
             }
 
-            let bytes = match fs::read(&file.abs_path) {
-                Ok(b) => b,
+            let content_hash = match hash_file_streaming(&file.abs_path) {
+                Ok(h) => h,
                 Err(e) => {
                     report.skipped_error += 1;
                     report.errors.push(FileIssue {
@@ -138,7 +156,6 @@ pub fn dry_run_index(db: &Db, paths: &[PathBuf], opts: &IndexOptions) -> Result<
                 }
             };
 
-            let content_hash = blake3::hash(&bytes).to_hex().to_string();
             if !opts.force
                 && let Some(rec) = &existing
                 && rec.content_hash == content_hash
@@ -147,15 +164,8 @@ pub fn dry_run_index(db: &Db, paths: &[PathBuf], opts: &IndexOptions) -> Result<
                 continue;
             }
 
-            match chunk_file(
-                file.kind,
-                &file.ext,
-                &bytes,
-                db.model(),
-                db.dimensions(),
-                opts.pdf_pages_per_chunk,
-            ) {
-                ChunkOutcome::Skipped(reason) => {
+            match dry_run_estimate_path(&file.abs_path, file.kind, &file.ext, &chunker_cfg) {
+                DryRunEstimate::Skipped(reason) => {
                     record_skip_reason(
                         &abs_str,
                         reason,
@@ -165,7 +175,7 @@ pub fn dry_run_index(db: &Db, paths: &[PathBuf], opts: &IndexOptions) -> Result<
                         &mut report.errors,
                     );
                 }
-                ChunkOutcome::Chunks { chunks, warnings } => {
+                DryRunEstimate::Exact { chunks, warnings } => {
                     for w in warnings {
                         report.errors.push(FileIssue {
                             path: abs_str.clone(),
@@ -184,17 +194,34 @@ pub fn dry_run_index(db: &Db, paths: &[PathBuf], opts: &IndexOptions) -> Result<
                         } else {
                             seen_hashes.insert(chunk.chunk_hash.clone());
                             report.chunks_to_embed += 1;
-                            report.estimated_tokens_to_embed += chunk.estimated_tokens;
-                            *report.tokens_by_kind.entry(file.kind).or_insert(0) +=
-                                chunk.estimated_tokens;
-                            report.estimated_cost_usd_paid += estimate_chunk_cost_usd(
-                                db.model(),
-                                file.kind,
-                                chunk.estimated_tokens,
-                                chunk.estimated_visual_tokens,
-                            );
+                            let total_tokens = chunk.token_estimate.total();
+                            report.estimated_tokens_to_embed += total_tokens;
+                            *report.tokens_by_kind.entry(file.kind).or_insert(0) += total_tokens;
+                            report.estimated_cost_usd_paid +=
+                                estimate_chunk_cost_usd(db.model(), &chunk.token_estimate);
                         }
                     }
+                }
+                DryRunEstimate::Estimated {
+                    chunk_count,
+                    tokens,
+                    warnings,
+                } => {
+                    for w in warnings {
+                        report.errors.push(FileIssue {
+                            path: abs_str.clone(),
+                            reason: w,
+                        });
+                    }
+
+                    *report.files_by_kind.entry(file.kind).or_insert(0) += 1;
+                    *report.chunks_by_kind.entry(file.kind).or_insert(0) += chunk_count;
+                    report.chunks_to_embed += chunk_count;
+                    let total_tokens = tokens.total();
+                    report.estimated_tokens_to_embed += total_tokens;
+                    *report.tokens_by_kind.entry(file.kind).or_insert(0) += total_tokens;
+                    report.estimated_cost_usd_paid +=
+                        estimate_chunk_cost_usd(db.model(), &tokens);
                 }
             }
         }
@@ -270,6 +297,7 @@ where
 
     on_progress(ProgressEvent::Scanned { total_files });
 
+    let chunker_cfg = build_chunker_config(db, opts);
     let mut seen_by_root: HashMap<String, HashSet<String>> = HashMap::new();
     let mut session_vectors: HashMap<String, Vec<f32>> = HashMap::new();
 
@@ -307,8 +335,8 @@ where
                 continue;
             }
 
-            let bytes = match fs::read(&file.abs_path) {
-                Ok(b) => b,
+            let content_hash = match hash_file_streaming(&file.abs_path) {
+                Ok(h) => h,
                 Err(e) => {
                     stats.skipped_error += 1;
                     stats.errors.push(FileIssue {
@@ -322,7 +350,6 @@ where
                 }
             };
 
-            let content_hash = blake3::hash(&bytes).to_hex().to_string();
             if !opts.force
                 && let Some(rec) = &existing
                 && rec.content_hash == content_hash
@@ -340,18 +367,18 @@ where
                 continue;
             }
 
-            let (chunks, warnings) = match chunk_file(
+            let (chunks, warnings) = match chunk_file_path(
+                &file.abs_path,
                 file.kind,
                 &file.ext,
-                &bytes,
-                db.model(),
-                db.dimensions(),
-                opts.pdf_pages_per_chunk,
+                &chunker_cfg,
             ) {
                 ChunkOutcome::Skipped(reason) => {
                     let is_err = matches!(
                         reason,
-                        SkipReason::EncryptedPdf | SkipReason::ParseError(_) | SkipReason::TooLarge(_)
+                        SkipReason::EncryptedPdf
+                            | SkipReason::ParseError(_)
+                            | SkipReason::TooLarge(_)
                     );
                     record_skip_reason(
                         &abs_str,
@@ -788,7 +815,7 @@ fn record_skip_reason(
         SkipReason::Empty | SkipReason::BinaryOrNonUtf8 => {
             *skipped_unsupported += 1;
         }
-        SkipReason::UnsupportedModel(msg) => {
+        SkipReason::UnsupportedModel(msg) | SkipReason::MissingTool(msg) => {
             *skipped_unsupported += 1;
             errors.push(FileIssue {
                 path: path.to_string(),
@@ -815,7 +842,9 @@ fn record_skip_reason(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{DEFAULT_AUDIO_CHUNK_SECS, DEFAULT_MAX_MEDIA_BYTES, DEFAULT_VIDEO_CHUNK_SECS};
     use crate::types::FileKind;
+    use std::fs;
     use std::sync::atomic::AtomicUsize;
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -946,12 +975,17 @@ mod tests {
             walk: WalkOptions {
                 allowed_kinds: FileKind::ALL.into_iter().collect(),
                 max_file_bytes: 1024 * 1024,
+                max_media_bytes: DEFAULT_MAX_MEDIA_BYTES,
                 no_ignore: false,
                 hidden: false,
                 include_secrets: false,
                 active_db_path: Some(db_path.clone()),
             },
             pdf_pages_per_chunk: 1,
+            audio_chunk_secs: DEFAULT_AUDIO_CHUNK_SECS,
+            video_chunk_secs: DEFAULT_VIDEO_CHUNK_SECS,
+            video_audio: true,
+            visual_docs: false,
             concurrency: 1,
             prune: true,
             force: false,
@@ -1033,12 +1067,17 @@ mod tests {
             walk: WalkOptions {
                 allowed_kinds: FileKind::ALL.into_iter().collect(),
                 max_file_bytes: 1024 * 1024,
+                max_media_bytes: DEFAULT_MAX_MEDIA_BYTES,
                 no_ignore: false,
                 hidden: false,
                 include_secrets: false,
                 active_db_path: Some(db_path),
             },
             pdf_pages_per_chunk: 1,
+            audio_chunk_secs: DEFAULT_AUDIO_CHUNK_SECS,
+            video_chunk_secs: DEFAULT_VIDEO_CHUNK_SECS,
+            video_audio: true,
+            visual_docs: false,
             concurrency: 1,
             prune: true,
             force: false,

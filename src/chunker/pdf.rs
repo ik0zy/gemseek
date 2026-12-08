@@ -4,7 +4,7 @@ use lopdf::Document;
 
 use crate::chunker::{ChunkOutcome, MAX_INLINE_BYTES, SkipReason, compute_chunk_hash};
 use crate::config::MAX_PDF_PAGES_PER_CHUNK;
-use crate::types::{ChunkDraft, ChunkPayload, FileKind};
+use crate::types::{ChunkDraft, ChunkPayload, FileKind, TokenEstimate};
 
 const MAX_FTS_CHARS: usize = 16_000;
 
@@ -109,10 +109,17 @@ pub fn chunk_pdf(
             line_end: None,
             page_start: Some(page_start),
             page_end: Some(page_end),
+            time_start_secs: None,
+            time_end_secs: None,
             fts_content,
             payload,
             estimated_tokens,
-            estimated_visual_tokens: visual_tokens,
+            token_estimate: TokenEstimate {
+                text: text_tokens,
+                image: visual_tokens,
+                audio: 0,
+                video: 0,
+            },
         });
     }
 

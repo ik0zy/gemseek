@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 
 use crate::config::{
-    DEFAULT_CONCURRENCY, DEFAULT_DAEMON_INTERVAL_SECS, DEFAULT_RPD_LIMIT, DEFAULT_RPM_LIMIT,
-    DEFAULT_TPM_LIMIT,
+    DEFAULT_AUDIO_CHUNK_SECS, DEFAULT_CONCURRENCY, DEFAULT_DAEMON_INTERVAL_SECS, DEFAULT_RPD_LIMIT,
+    DEFAULT_RPM_LIMIT, DEFAULT_TPM_LIMIT, DEFAULT_VIDEO_CHUNK_SECS,
 };
 use crate::types::{FileKind, SearchMode};
 
@@ -60,9 +60,13 @@ pub enum Commands {
 /// Shared file discovery and chunking filters.
 #[derive(Debug, Clone, Args)]
 pub struct FilterArgs {
-    /// File modalities to include (comma-separated or repeatable: text,code,pdf,image)
+    /// File modalities to include (comma-separated or repeatable: text,code,doc,pdf,image,audio,video)
     #[arg(long, value_delimiter = ',', value_name = "KIND")]
     pub kinds: Vec<FileKind>,
+
+    /// Skip office, presentation, spreadsheet, and ebook documents
+    #[arg(long)]
+    pub no_docs: bool,
 
     /// Skip image files
     #[arg(long)]
@@ -72,13 +76,41 @@ pub struct FilterArgs {
     #[arg(long)]
     pub no_pdf: bool,
 
-    /// Skip files larger than this size in MB
+    /// Skip audio files
+    #[arg(long)]
+    pub no_audio: bool,
+
+    /// Skip video files
+    #[arg(long)]
+    pub no_video: bool,
+
+    /// Skip non-media files larger than this size in MB
     #[arg(long, default_value_t = 25, value_name = "MB")]
     pub max_size: u64,
+
+    /// Skip audio/video files larger than this size in MB (0 = unlimited)
+    #[arg(long, default_value_t = 2048, value_name = "MB")]
+    pub max_media_size: u64,
 
     /// Number of PDF pages per embedding chunk (1..=6)
     #[arg(long, default_value_t = 1, value_name = "1..=6")]
     pub pdf_pages: usize,
+
+    /// Audio chunk duration in seconds (10..=180)
+    #[arg(long, default_value_t = DEFAULT_AUDIO_CHUNK_SECS, value_name = "10..=180")]
+    pub audio_secs: usize,
+
+    /// Video chunk duration in seconds (10..=120)
+    #[arg(long, default_value_t = DEFAULT_VIDEO_CHUNK_SECS, value_name = "10..=120")]
+    pub video_secs: usize,
+
+    /// Do not extract separate audio-track chunks from video files
+    #[arg(long)]
+    pub no_video_audio: bool,
+
+    /// Render Office/presentation files via LibreOffice to PDF for visual slide/page embeddings
+    #[arg(long)]
+    pub visual_docs: bool,
 
     /// Do not respect .gitignore / .ignore rules
     #[arg(long)]
@@ -167,6 +199,14 @@ pub struct SearchArgs {
     /// Optional query image for visual or cross-modal search
     #[arg(long, value_name = "PATH")]
     pub image: Option<PathBuf>,
+
+    /// Optional query audio clip for audio or cross-modal search
+    #[arg(long, value_name = "PATH")]
+    pub audio: Option<PathBuf>,
+
+    /// Optional query video clip for video or cross-modal search
+    #[arg(long, value_name = "PATH")]
+    pub video: Option<PathBuf>,
 
     /// Retrieval mode: hybrid (vector + FTS5), vector, or offline keyword (FTS5)
     #[arg(long, value_enum, default_value_t = SearchMode::Hybrid)]
@@ -444,5 +484,53 @@ mod tests {
         assert!(Cli::try_parse_from(["gemseek", "daemon", "logs", "-f", "-n", "20"]).is_ok());
         assert!(Cli::try_parse_from(["gemseek", "daemon", "stop"]).is_ok());
         assert!(Cli::try_parse_from(["gemseek", "daemon", "install-service"]).is_ok());
+    }
+
+    #[test]
+    fn parses_media_and_doc_flags() {
+        let cli = Cli::try_parse_from([
+            "gemseek",
+            "index",
+            "--no-video",
+            "--no-docs",
+            "--max-media-size",
+            "512",
+            "--audio-secs",
+            "90",
+            "--video-secs",
+            "45",
+            "--no-video-audio",
+            "--visual-docs",
+            "./media",
+        ])
+        .unwrap();
+        let Commands::Index(args) = cli.command else {
+            panic!("expected Index");
+        };
+        assert!(args.filter.no_video);
+        assert!(args.filter.no_docs);
+        assert_eq!(args.filter.max_media_size, 512);
+        assert_eq!(args.filter.audio_secs, 90);
+        assert_eq!(args.filter.video_secs, 45);
+        assert!(args.filter.no_video_audio);
+        assert!(args.filter.visual_docs);
+
+        let s = Cli::try_parse_from([
+            "gemseek",
+            "search",
+            "--audio",
+            "clip.flac",
+            "--video",
+            "scene.mkv",
+            "--kind",
+            "audio,video,doc",
+        ])
+        .unwrap();
+        let Commands::Search(sa) = s.command else {
+            panic!("expected Search");
+        };
+        assert_eq!(sa.audio, Some(PathBuf::from("clip.flac")));
+        assert_eq!(sa.video, Some(PathBuf::from("scene.mkv")));
+        assert_eq!(sa.kinds, vec![FileKind::Audio, FileKind::Video, FileKind::Doc]);
     }
 }

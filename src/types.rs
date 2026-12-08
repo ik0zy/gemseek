@@ -5,7 +5,7 @@ use std::str::FromStr;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-/// Supported local file modalities for v1 indexing and search.
+/// Supported local file modalities for indexing and search.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, ValueEnum, Serialize, Deserialize,
 )]
@@ -13,25 +13,38 @@ use serde::{Deserialize, Serialize};
 pub enum FileKind {
     Text,
     Code,
+    Doc,
     Pdf,
     Image,
+    Audio,
+    Video,
 }
 
 impl FileKind {
-    pub const ALL: [FileKind; 4] = [
+    pub const ALL: [FileKind; 7] = [
         FileKind::Text,
         FileKind::Code,
+        FileKind::Doc,
         FileKind::Pdf,
         FileKind::Image,
+        FileKind::Audio,
+        FileKind::Video,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             FileKind::Text => "text",
             FileKind::Code => "code",
+            FileKind::Doc => "doc",
             FileKind::Pdf => "pdf",
             FileKind::Image => "image",
+            FileKind::Audio => "audio",
+            FileKind::Video => "video",
         }
+    }
+
+    pub fn is_media(self) -> bool {
+        matches!(self, FileKind::Audio | FileKind::Video)
     }
 }
 
@@ -46,10 +59,13 @@ impl FromStr for FileKind {
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "text" => Ok(FileKind::Text),
+            "text" | "txt" => Ok(FileKind::Text),
             "code" => Ok(FileKind::Code),
+            "doc" | "docs" | "document" | "office" => Ok(FileKind::Doc),
             "pdf" => Ok(FileKind::Pdf),
             "image" | "img" => Ok(FileKind::Image),
+            "audio" | "snd" => Ok(FileKind::Audio),
+            "video" | "vid" => Ok(FileKind::Video),
             other => Err(format!("unsupported file kind `{other}`")),
         }
     }
@@ -102,6 +118,59 @@ pub enum ChunkPayload {
     InlineData { mime_type: String, data: Vec<u8> },
 }
 
+/// Per-modality token breakdown used for accurate paid-tier cost estimation and TPM pacing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenEstimate {
+    pub text: u64,
+    pub image: u64,
+    pub audio: u64,
+    pub video: u64,
+}
+
+impl TokenEstimate {
+    pub fn text_only(tokens: u64) -> Self {
+        Self {
+            text: tokens,
+            ..Default::default()
+        }
+    }
+
+    pub fn image_only(tokens: u64) -> Self {
+        Self {
+            image: tokens,
+            ..Default::default()
+        }
+    }
+
+    pub fn audio_only(tokens: u64) -> Self {
+        Self {
+            audio: tokens,
+            ..Default::default()
+        }
+    }
+
+    pub fn video_only(tokens: u64) -> Self {
+        Self {
+            video: tokens,
+            ..Default::default()
+        }
+    }
+
+    pub fn total(self) -> u64 {
+        self.text
+            .saturating_add(self.image)
+            .saturating_add(self.audio)
+            .saturating_add(self.video)
+    }
+
+    pub fn add_assign(&mut self, other: TokenEstimate) {
+        self.text = self.text.saturating_add(other.text);
+        self.image = self.image.saturating_add(other.image);
+        self.audio = self.audio.saturating_add(other.audio);
+        self.video = self.video.saturating_add(other.video);
+    }
+}
+
 /// A single indexable chunk extracted from a local file.
 #[derive(Debug, Clone)]
 pub struct ChunkDraft {
@@ -112,12 +181,14 @@ pub struct ChunkDraft {
     pub line_end: Option<usize>,
     pub page_start: Option<usize>,
     pub page_end: Option<usize>,
+    pub time_start_secs: Option<u64>,
+    pub time_end_secs: Option<u64>,
     pub fts_content: String,
     pub payload: ChunkPayload,
-    /// Estimated total input tokens for cost dry-runs.
+    /// Estimated total input tokens for TPM pacing and cost dry-runs.
     pub estimated_tokens: u64,
-    /// Portion of `estimated_tokens` billed at visual/image rate (images & PDF page renders).
-    pub estimated_visual_tokens: u64,
+    /// Modality-specific token breakdown for accurate cost estimation.
+    pub token_estimate: TokenEstimate,
 }
 
 /// A ranked search result returned to CLI or UI callers.
@@ -131,6 +202,8 @@ pub struct SearchHit {
     pub line_end: Option<usize>,
     pub page_start: Option<usize>,
     pub page_end: Option<usize>,
+    pub time_start_secs: Option<u64>,
+    pub time_end_secs: Option<u64>,
     pub snippet: String,
     pub score: f32,
     pub vector_score: Option<f32>,
@@ -241,6 +314,7 @@ pub struct StatusReport {
     pub roots: Vec<RootStatus>,
     pub files_by_kind: BTreeMap<FileKind, usize>,
     pub chunks_by_kind: BTreeMap<FileKind, usize>,
+    pub detected_tools: Vec<String>,
     pub api_key_source: KeySource,
     pub api_key_masked: Option<String>,
 }
@@ -252,11 +326,37 @@ pub struct WatchRootConfig {
     pub pdf_pages: usize,
     pub kinds: Vec<FileKind>,
     pub max_file_bytes: u64,
+    #[serde(default = "default_watch_max_media_bytes")]
+    pub max_media_bytes: u64,
+    #[serde(default = "default_watch_audio_secs")]
+    pub audio_secs: usize,
+    #[serde(default = "default_watch_video_secs")]
+    pub video_secs: usize,
+    #[serde(default = "default_watch_video_audio")]
+    pub video_audio: bool,
+    #[serde(default)]
+    pub visual_docs: bool,
     pub no_ignore: bool,
     pub hidden: bool,
     pub include_secrets: bool,
     pub prune: bool,
     pub added_at: i64,
+}
+
+fn default_watch_max_media_bytes() -> u64 {
+    2048 * 1024 * 1024
+}
+
+fn default_watch_audio_secs() -> usize {
+    120
+}
+
+fn default_watch_video_secs() -> usize {
+    60
+}
+
+fn default_watch_video_audio() -> bool {
+    true
 }
 
 /// Detailed runtime status of the background indexing daemon.

@@ -109,20 +109,66 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
+fn is_gemseek_daemon_cmdline(raw: &[u8]) -> bool {
+    let args: Vec<String> = raw
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    let Some(argv0) = args.first() else {
+        return false;
+    };
+    let bin_name = Path::new(argv0)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| argv0.clone());
+    if !bin_name.starts_with("gemseek") {
+        return false;
+    }
+    let has_daemon = args.iter().skip(1).any(|a| a == "daemon");
+    let has_run = args.iter().skip(1).any(|a| a == "run");
+    has_daemon && has_run
+}
+
+/// Checks whether `pid` is alive AND actually refers to a running `gemseek ... daemon run` process.
+pub fn is_gemseek_daemon_pid(pid: u32) -> bool {
+    if !is_pid_alive(pid) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            return false;
+        };
+        is_gemseek_daemon_cmdline(&raw)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 fn read_active_pid(db_path: &Path, db: Option<&Db>) -> Option<u32> {
     let pid_path = daemon_pid_path(db_path);
     if let Ok(raw) = fs::read_to_string(&pid_path)
         && let Ok(pid) = raw.trim().parse::<u32>()
-        && is_pid_alive(pid)
+        && is_gemseek_daemon_pid(pid)
     {
         return Some(pid);
     }
-    if let Some(d) = db
-        && let Ok(Some(raw)) = d.get_daemon_state("pid")
-        && let Ok(pid) = raw.trim().parse::<u32>()
-        && is_pid_alive(pid)
-    {
-        return Some(pid);
+    if let Some(d) = db {
+        let state = d
+            .get_daemon_state("state")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if !matches!(state.as_str(), "stopped" | "not_started" | "")
+            && let Ok(Some(raw)) = d.get_daemon_state("pid")
+            && let Ok(pid) = raw.trim().parse::<u32>()
+            && is_gemseek_daemon_pid(pid)
+        {
+            return Some(pid);
+        }
     }
     None
 }
@@ -613,6 +659,7 @@ pub async fn run_daemon_loop(
 
     let now_u = unix_now_secs().to_string();
     let _ = db.set_daemon_states(&[
+        ("pid", ""),
         ("state", "stopped"),
         ("updated_at", &now_u),
         ("current_file", ""),
@@ -746,8 +793,8 @@ pub fn stop_daemon(db_path: &Path) -> Result<StopOutcome> {
 
     if exited {
         let _ = fs::remove_file(daemon_pid_path(db_path));
-        if let Some(db) = db_opt {
-            let _ = db.set_daemon_state("state", "stopped");
+        if let Some(mut db) = db_opt {
+            let _ = db.set_daemon_states(&[("state", "stopped"), ("pid", "")]);
         }
     }
 
@@ -808,20 +855,21 @@ pub fn daemon_status(
     let pending_cached_chunks = db.pending_embedding_count()?;
     let daily_calls_count = db.get_daily_calls(&pt_today)?;
 
-    let file_pid = fs::read_to_string(&pid_path)
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok());
-    let state_pid = st.get("pid").and_then(|s| s.trim().parse::<u32>().ok());
-    let candidate_pid = file_pid.or(state_pid);
-    let running = candidate_pid.is_some_and(is_pid_alive);
-
     let raw_state = st
         .get("state")
         .cloned()
         .unwrap_or_else(|| "not_started".to_string());
+
+    let file_pid = fs::read_to_string(&pid_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let state_pid = st.get("pid").and_then(|s| s.trim().parse::<u32>().ok());
+    let active_pid = read_active_pid(db_path, Some(&db));
+    let running = active_pid.is_some();
+
     let stale_pid = !running
-        && (candidate_pid.is_some()
-            && !matches!(raw_state.as_str(), "stopped" | "not_started"));
+        && (file_pid.is_some()
+            || (!matches!(raw_state.as_str(), "stopped" | "not_started") && state_pid.is_some()));
 
     let non_empty = |key: &str| {
         st.get(key)
@@ -845,7 +893,7 @@ pub fn daemon_status(
     Ok(DaemonStatusReport {
         running,
         stale_pid,
-        pid: if running { candidate_pid } else { None },
+        pid: active_pid,
         state,
         db_path: db_path.to_string_lossy().to_string(),
         log_path: st
@@ -1032,4 +1080,47 @@ fn run_systemctl(args: &[&str]) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn matches_only_gemseek_daemon_run_cmdline() {
+        assert!(is_gemseek_daemon_cmdline(
+            b"/home/saidul/.local/bin/gemseek\0--db\0/tmp/index.db\0daemon\0run\0"
+        ));
+        assert!(is_gemseek_daemon_cmdline(b"gemseek\0daemon\0run\0"));
+        assert!(!is_gemseek_daemon_cmdline(b"/usr/bin/pipewire\0"));
+        assert!(!is_gemseek_daemon_cmdline(b"/home/saidul/.local/bin/gemseek\0status\0"));
+        assert!(!is_gemseek_daemon_cmdline(b""));
+    }
+
+    #[test]
+    fn ignores_reused_non_gemseek_pid_after_reboot() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("idx.db");
+        let mut db = Db::open(&db_path, Some("gemini-embedding-2"), Some(128)).unwrap();
+
+        // PID 1 exists on Linux (/sbin/init or systemd) but is not `gemseek daemon run`.
+        db.set_daemon_states(&[("state", "stopped"), ("pid", "1")])
+            .unwrap();
+        assert!(read_active_pid(&db_path, Some(&db)).is_none());
+        let st1 = daemon_status(&db_path, None, None).unwrap();
+        assert!(!st1.running);
+        assert_eq!(st1.pid, None);
+        assert_eq!(st1.state, "stopped");
+
+        // Even if state was left in `indexing` across an unclean reboot and PID was reused:
+        db.set_daemon_states(&[("state", "indexing"), ("pid", "1")])
+            .unwrap();
+        assert!(read_active_pid(&db_path, Some(&db)).is_none());
+        let st2 = daemon_status(&db_path, None, None).unwrap();
+        assert!(!st2.running);
+        assert!(st2.stale_pid);
+        assert_eq!(st2.pid, None);
+        assert_eq!(st2.state, "stopped_unexpectedly");
+    }
 }

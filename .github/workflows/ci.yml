@@ -12,6 +12,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install Linux GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libfontconfig-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libx11-xcb-dev \
+            libvulkan1
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -20,17 +32,19 @@ jobs:
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests
-        run: cargo test --locked
+      - name: Run workspace unit tests
+        run: cargo test --workspace
 
-      - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Run workspace clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Build release binary
-        run: cargo build --release --locked
+      - name: Build release binaries
+        run: cargo build --release --workspace
 
-      - name: Upload release binary
+      - name: Upload release binaries
         uses: actions/upload-artifact@v4
         with:
           name: gemseek-linux-x86_64
-          path: target/release/gemseek
+          path: |
+            target/release/gemseek
+            target/release/gemseek-gui

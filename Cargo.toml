@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/gemseek-gui"]
+default-members = ["."]
+
 [package]
 name = "gemseek"
 version = "0.1.0"
@@ -5,7 +9,6 @@ edition = "2024"
 description = "Lightweight multimodal local file semantic search powered by the Gemini Embedding API"
 
 [dependencies]
-anyhow = "1.0"
 base64 = "0.23"
 blake3 = "1.8"
 calamine = "0.40"
@@ -20,6 +23,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 indicatif = "0.18"
 lopdf = "0.48"
 quick-xml = "0.42"
+ratatui = "0.30"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "gzip"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }

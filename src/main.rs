@@ -99,6 +99,15 @@ async fn dispatch(cli: Cli) -> Result<()> {
             clap_complete::generate(args.shell, &mut cmd, bin_name, &mut io::stdout());
             Ok(())
         }
+        Commands::Tui(args) => gemseek::tui::run_tui(
+            &db_path,
+            &config_path,
+            cli.api_key.as_deref(),
+            req_model,
+            req_dim,
+            args.query,
+            args.mode,
+        ),
     }
 }
 

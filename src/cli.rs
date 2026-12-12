@@ -56,8 +56,22 @@ pub enum Commands {
     /// Run and manage the continuous background indexing daemon
     Daemon(DaemonArgs),
 
+    /// Interactive terminal search (offline as you type, Enter for semantic search)
+    Tui(TuiArgs),
+
     /// Generate shell Tab-completion script (bash, zsh, fish, powershell, elvish)
     Completions(CompletionsArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TuiArgs {
+    /// Optional initial query
+    #[arg(value_name = "QUERY")]
+    pub query: Option<String>,
+
+    /// Retrieval mode used when pressing Enter (hybrid, vector, keyword)
+    #[arg(long, value_enum, default_value_t = SearchMode::Hybrid)]
+    pub mode: SearchMode,
 }
 
 #[derive(Debug, Args)]
@@ -555,5 +569,16 @@ mod tests {
             panic!("expected Search");
         };
         assert_eq!(sa2.kinds, vec![FileKind::Doc, FileKind::Image]);
+    }
+
+    #[test]
+    fn parses_tui_command() {
+        let cli = Cli::try_parse_from(["gemseek", "tui", "mapreduce", "--mode", "keyword"]).unwrap();
+        let Commands::Tui(args) = cli.command else {
+            panic!("expected Tui");
+        };
+        assert_eq!(args.query.as_deref(), Some("mapreduce"));
+        assert_eq!(args.mode, SearchMode::Keyword);
+        assert!(Cli::try_parse_from(["gemseek", "tui"]).is_ok());
     }
 }

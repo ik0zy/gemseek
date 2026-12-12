@@ -1,0 +1,2386 @@
+//! Full-featured desktop workspace window (`gemseek-gui`), opened via the desktop app icon.
+//! Supports Search, Folders & Index, Daemon & Usage, Settings & API Key, and F11 fullscreen.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use gemseek::config::resolve_api_key;
+use gemseek::db::Db;
+use gemseek::desktop::{
+    format_bytes, format_eta, kind_filter_label, mode_label, next_kind_filter, next_mode,
+    open_parent_folder, open_path, score_label,
+};
+use gemseek::gemini::GeminiClient;
+use gemseek::rate_limit::RateLimitConfig;
+use gemseek::search::{SearchOptions, run_search, search_with_vector};
+use gemseek::types::{FileKind, SearchHit, SearchMode};
+use gpui::{
+    AnyElement, AsyncApp, ClipboardItem, Context, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, PathPromptOptions, Render,
+    ScrollHandle, StatefulInteractiveElement, Styled, StyledImage, WeakEntity, Window, div, img,
+    px,
+};
+
+use crate::launcher::is_previewable_image;
+use crate::state::{
+    AppSnapshot, AppTab, DaemonControl, MediaAttachment, PacingUpdate, add_watch_folder,
+    clear_api_key, key_source_label, load_snapshot, preview_text_for_hit, remove_watch_folder,
+    run_daemon_control, save_api_key, save_pacing_settings, trigger_rescan,
+};
+use crate::text_input::{InputEdit, TextBuffer};
+use crate::theme::{
+    ACCENT, ACCENT_DIM, BG_CANVAS, BG_ELEVATED, BG_PILL, BG_SELECTED, BG_SURFACE, BORDER,
+    BORDER_STRONG, STATUS_OK, STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
+    daemon_status_color, hairline_h, hairline_v, key_hint, kind_badge, progress_bar,
+    section_heading, status_dot,
+};
+
+const WORKSPACE_LIMIT: usize = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveField {
+    Search,
+    ApiKey,
+    Rpm,
+    Tpm,
+    Rpd,
+    Interval,
+    Concurrency,
+}
+
+pub struct WorkspaceView {
+    db_path: PathBuf,
+    config_path: PathBuf,
+    req_model: Option<String>,
+    req_dim: Option<usize>,
+    rt: Arc<tokio::runtime::Runtime>,
+    focus_handle: FocusHandle,
+    results_scroll: ScrollHandle,
+    logs_scroll: ScrollHandle,
+
+    tab: AppTab,
+    active_field: ActiveField,
+
+    // Search state
+    query: TextBuffer,
+    mode: SearchMode,
+    kind: Option<FileKind>,
+    chunks_mode: bool,
+    media: Option<MediaAttachment>,
+    hits: Vec<SearchHit>,
+    selected: usize,
+    preview_text: String,
+    preview_for: Option<(String, Option<usize>)>,
+    searching: bool,
+    search_seq: u64,
+    semantic_key: Option<String>,
+
+    // Settings buffers
+    api_key_input: TextBuffer,
+    rpm_input: TextBuffer,
+    tpm_input: TextBuffer,
+    rpd_input: TextBuffer,
+    interval_input: TextBuffer,
+    concurrency_input: TextBuffer,
+
+    // Live snapshot & toast
+    snapshot: Option<AppSnapshot>,
+    banner: Option<(String, bool)>,
+    poll_generation: u64,
+}
+
+impl WorkspaceView {
+    pub fn new(
+        db_path: PathBuf,
+        config_path: PathBuf,
+        req_model: Option<String>,
+        req_dim: Option<usize>,
+        rt: Arc<tokio::runtime::Runtime>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
+        let snapshot =
+            load_snapshot(&db_path, &config_path, req_model.as_deref(), req_dim).ok();
+        let (rpm, tpm, rpd, interval, conc) = match &snapshot {
+            Some(s) => (
+                s.daemon.rpm_limit.to_string(),
+                s.daemon.tpm_limit.to_string(),
+                s.daemon.rpd_limit.to_string(),
+                s.daemon.interval_secs.to_string(),
+                s.daemon.concurrency.to_string(),
+            ),
+            None => (
+                "90".into(),
+                "27000".into(),
+                "950".into(),
+                "60".into(),
+                "4".into(),
+            ),
+        };
+
+        Self {
+            db_path,
+            config_path,
+            req_model,
+            req_dim,
+            rt,
+            focus_handle,
+            results_scroll: ScrollHandle::new(),
+            logs_scroll: ScrollHandle::new(),
+            tab: AppTab::Search,
+            active_field: ActiveField::Search,
+            query: TextBuffer::default(),
+            mode: SearchMode::Hybrid,
+            kind: None,
+            chunks_mode: false,
+            media: None,
+            hits: Vec::new(),
+            selected: 0,
+            preview_text: String::new(),
+            preview_for: None,
+            searching: false,
+            search_seq: 0,
+            semantic_key: None,
+            api_key_input: TextBuffer::masked(),
+            rpm_input: TextBuffer::new(rpm),
+            tpm_input: TextBuffer::new(tpm),
+            rpd_input: TextBuffer::new(rpd),
+            interval_input: TextBuffer::new(interval),
+            concurrency_input: TextBuffer::new(conc),
+            snapshot,
+            banner: None,
+            poll_generation: 0,
+        }
+    }
+
+    fn set_banner(&mut self, msg: impl Into<String>, is_err: bool) {
+        self.banner = Some((msg.into(), is_err));
+    }
+
+    fn switch_tab(&mut self, tab: AppTab, cx: &mut Context<Self>) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        self.active_field = match tab {
+            AppTab::Search => ActiveField::Search,
+            AppTab::Settings => ActiveField::ApiKey,
+            _ => ActiveField::Search,
+        };
+        self.refresh_snapshot(cx);
+        if tab == AppTab::Daemon {
+            self.start_daemon_polling(cx);
+        } else {
+            self.poll_generation = self.poll_generation.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
+    fn start_daemon_polling(&mut self, cx: &mut Context<Self>) {
+        self.poll_generation = self.poll_generation.wrapping_add(1);
+        let poll_gen = self.poll_generation;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if this.poll_generation != poll_gen || this.tab != AppTab::Daemon {
+                            return false;
+                        }
+                        this.refresh_snapshot(cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_snapshot(&mut self, cx: &mut Context<Self>) {
+        let db_path = self.db_path.clone();
+        let config_path = self.config_path.clone();
+        let req_model = self.req_model.clone();
+        let req_dim = self.req_dim;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    load_snapshot(&db_path, &config_path, req_model.as_deref(), req_dim)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(snap) = res {
+                    this.snapshot = Some(snap);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn current_semantic_key(&self) -> String {
+        let media_s = self
+            .media
+            .as_ref()
+            .map(|m| m.path().to_string_lossy().into_owned())
+            .unwrap_or_default();
+        format!(
+            "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{media_s}",
+            self.query.as_str().trim(),
+            self.mode,
+            kind_filter_label(self.kind),
+            self.chunks_mode
+        )
+    }
+
+    fn selected_hit(&self) -> Option<&SearchHit> {
+        self.hits.get(self.selected)
+    }
+
+    fn refresh_preview(&mut self) {
+        let want = self
+            .selected_hit()
+            .map(|h| (h.path.clone(), h.line_start));
+        if want == self.preview_for {
+            return;
+        }
+        self.preview_text = self
+            .selected_hit()
+            .map(preview_text_for_hit)
+            .unwrap_or_default();
+        self.preview_for = want;
+    }
+
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.hits.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let max = (self.hits.len() - 1) as isize;
+        let next = (self.selected as isize + delta).clamp(0, max) as usize;
+        if next != self.selected {
+            self.selected = next;
+            self.results_scroll.scroll_to_item(self.selected);
+            self.refresh_preview();
+            cx.notify();
+        }
+    }
+
+    fn build_search_options(&self, mode: SearchMode) -> SearchOptions {
+        let mut image_path = None;
+        let mut audio_path = None;
+        let mut video_path = None;
+        if let Some(m) = &self.media {
+            match m {
+                MediaAttachment::Image(p) => image_path = Some(p.clone()),
+                MediaAttachment::Audio(p) => audio_path = Some(p.clone()),
+                MediaAttachment::Video(p) => video_path = Some(p.clone()),
+            }
+        }
+        let q = self.query.as_str().trim();
+        SearchOptions {
+            query: (!q.is_empty()).then(|| q.to_string()),
+            image_path,
+            audio_path,
+            video_path,
+            mode,
+            kinds: self.kind.into_iter().collect(),
+            path_prefix: None,
+            exts: Vec::new(),
+            limit: WORKSPACE_LIMIT,
+            chunks: self.chunks_mode,
+            min_score: None,
+        }
+    }
+
+    fn trigger_local_search(&mut self, cx: &mut Context<Self>) {
+        self.search_seq = self.search_seq.wrapping_add(1);
+        let seq = self.search_seq;
+        self.searching = false;
+
+        let q = self.query.as_str().trim().to_string();
+        if q.is_empty() {
+            self.hits.clear();
+            self.selected = 0;
+            self.refresh_preview();
+            cx.notify();
+            return;
+        }
+
+        let db_path = self.db_path.clone();
+        let req_model = self.req_model.clone();
+        let req_dim = self.req_dim;
+        let opts = SearchOptions {
+            query: Some(q.clone()),
+            image_path: None,
+            audio_path: None,
+            video_path: None,
+            mode: SearchMode::Keyword,
+            kinds: self.kind.into_iter().collect(),
+            path_prefix: None,
+            exts: Vec::new(),
+            limit: WORKSPACE_LIMIT,
+            chunks: self.chunks_mode,
+            min_score: None,
+        };
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let db = Db::open_existing(&db_path, req_model.as_deref(), req_dim)
+                        .map_err(|e| e.to_string())?;
+                    search_with_vector(&db, None, Some(&q), SearchMode::Keyword, &opts)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.search_seq != seq {
+                    return;
+                }
+                match res {
+                    Ok(hits) => {
+                        this.hits = hits;
+                        this.selected = 0;
+                        this.refresh_preview();
+                    }
+                    Err(e) => this.set_banner(e, true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_semantic_search(&mut self, cx: &mut Context<Self>) {
+        if self.query.as_str().trim().is_empty() && self.media.is_none() {
+            return;
+        }
+        let eff_mode = if self.media.is_some() && self.mode == SearchMode::Keyword {
+            SearchMode::Vector
+        } else {
+            self.mode
+        };
+        if eff_mode == SearchMode::Keyword {
+            self.trigger_local_search(cx);
+            return;
+        }
+
+        self.search_seq = self.search_seq.wrapping_add(1);
+        let seq = self.search_seq;
+        let key = self.current_semantic_key();
+        self.searching = true;
+        self.banner = None;
+        cx.notify();
+
+        let db_path = self.db_path.clone();
+        let config_path = self.config_path.clone();
+        let req_model = self.req_model.clone();
+        let req_dim = self.req_dim;
+        let opts = self.build_search_options(eff_mode);
+        let rt = self.rt.clone();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let db = Db::open_existing(&db_path, req_model.as_deref(), req_dim)
+                        .map_err(|e| e.to_string())?;
+                    let (maybe_key, _) = resolve_api_key(None, &config_path);
+                    let api_key = maybe_key.ok_or_else(|| {
+                        "No Gemini API key configured. Add one in Settings.".to_string()
+                    })?;
+                    let client = GeminiClient::new(api_key, db.model().to_string(), db.dimensions())
+                        .map_err(|e| e.to_string())?;
+                    rt.block_on(run_search(&db, Some(&client), &opts))
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.search_seq != seq {
+                    return;
+                }
+                this.searching = false;
+                match res {
+                    Ok(hits) => {
+                        this.hits = hits;
+                        this.selected = 0;
+                        this.semantic_key = Some(key);
+                        if this.hits.is_empty() {
+                            this.set_banner("No semantic matches above noise threshold.", false);
+                        }
+                        this.refresh_preview();
+                    }
+                    Err(e) => this.set_banner(e, true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick_media_attachment(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Attach image, audio, or video for cross-modal search".into()),
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            if let Ok(Ok(Some(mut paths))) = rx.await
+                && let Some(path) = paths.pop()
+            {
+                let _ = this.update(cx, |this, cx| {
+                    match MediaAttachment::from_path(path) {
+                        Ok(att) => {
+                            this.media = Some(att);
+                            this.semantic_key = None;
+                            this.set_banner("Media attached — press Enter to search.", false);
+                        }
+                        Err(e) => this.set_banner(e, true),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn pick_watch_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select folder to watch and index".into()),
+        });
+        let db_path = self.db_path.clone();
+        let req_model = self.req_model.clone();
+        let req_dim = self.req_dim;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            if let Ok(Ok(Some(mut paths))) = rx.await
+                && let Some(folder) = paths.pop()
+            {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        add_watch_folder(&db_path, req_model.as_deref(), req_dim, &folder)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    match res {
+                        Ok(msg) => this.set_banner(msg, false),
+                        Err(e) => this.set_banner(e, true),
+                    }
+                    this.refresh_snapshot(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn remove_folder(&mut self, folder: String, cx: &mut Context<Self>) {
+        let db_path = self.db_path.clone();
+        let req_model = self.req_model.clone();
+        let req_dim = self.req_dim;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    remove_watch_folder(&db_path, req_model.as_deref(), req_dim, &folder)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(msg) => this.set_banner(msg, false),
+                    Err(e) => this.set_banner(e, true),
+                }
+                this.refresh_snapshot(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_daemon_rescan(&mut self, cx: &mut Context<Self>) {
+        match trigger_rescan(&self.db_path, self.req_model.as_deref(), self.req_dim) {
+            Ok(msg) => self.set_banner(msg, false),
+            Err(e) => self.set_banner(e, true),
+        }
+        self.refresh_snapshot(cx);
+        cx.notify();
+    }
+
+    fn run_daemon_action(&mut self, action: DaemonControl, cx: &mut Context<Self>) {
+        let db_path = self.db_path.clone();
+        let config_path = self.config_path.clone();
+        let req_model = self.req_model.clone();
+        let req_dim = self.req_dim;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    run_daemon_control(action, &db_path, &config_path, req_model.as_deref(), req_dim)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(msg) => this.set_banner(msg, false),
+                    Err(e) => this.set_banner(e, true),
+                }
+                this.refresh_snapshot(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_key_action(&mut self, cx: &mut Context<Self>) {
+        match save_api_key(&self.config_path, self.api_key_input.as_str()) {
+            Ok(msg) => {
+                self.api_key_input.clear();
+                self.set_banner(msg, false);
+                self.refresh_snapshot(cx);
+            }
+            Err(e) => self.set_banner(e, true),
+        }
+        cx.notify();
+    }
+
+    fn clear_key_action(&mut self, cx: &mut Context<Self>) {
+        match clear_api_key(&self.config_path) {
+            Ok(msg) => {
+                self.set_banner(msg, false);
+                self.refresh_snapshot(cx);
+            }
+            Err(e) => self.set_banner(e, true),
+        }
+        cx.notify();
+    }
+
+    fn save_pacing_action(&mut self, cx: &mut Context<Self>) {
+        let parse_usize = |b: &TextBuffer, name: &str| {
+            b.as_str()
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("Invalid number for {name}"))
+        };
+        let parse_u64 = |b: &TextBuffer, name: &str| {
+            b.as_str()
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("Invalid number for {name}"))
+        };
+
+        let parsed = (|| -> Result<PacingUpdate, String> {
+            Ok(PacingUpdate {
+                rate: RateLimitConfig {
+                    rpm: parse_usize(&self.rpm_input, "RPM")?,
+                    tpm: parse_u64(&self.tpm_input, "TPM")?,
+                    rpd: parse_usize(&self.rpd_input, "RPD")?,
+                },
+                interval_secs: parse_u64(&self.interval_input, "Interval")?,
+                concurrency: parse_usize(&self.concurrency_input, "Concurrency")?,
+            })
+        })();
+
+        match parsed {
+            Err(e) => {
+                self.set_banner(e, true);
+                cx.notify();
+            }
+            Ok(update) => {
+                let db_path = self.db_path.clone();
+                let req_model = self.req_model.clone();
+                let req_dim = self.req_dim;
+                cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            save_pacing_settings(&db_path, req_model.as_deref(), req_dim, update)
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        match res {
+                            Ok(msg) => this.set_banner(msg, false),
+                            Err(e) => this.set_banner(e, true),
+                        }
+                        this.refresh_snapshot(cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let ctrl = ks.modifiers.control || ks.modifiers.platform;
+        let alt = ks.modifiers.alt;
+        let shift = ks.modifiers.shift;
+
+        if ks.key == "f11" {
+            window.toggle_fullscreen();
+            return;
+        }
+        if (ctrl || alt) && matches!(ks.key.as_str(), "1" | "2" | "3" | "4") {
+            let next = match ks.key.as_str() {
+                "1" => AppTab::Search,
+                "2" => AppTab::Folders,
+                "3" => AppTab::Daemon,
+                _ => AppTab::Settings,
+            };
+            self.switch_tab(next, cx);
+            return;
+        }
+        if ctrl && ks.key == "q" {
+            cx.quit();
+            return;
+        }
+
+        match self.tab {
+            AppTab::Search => self.handle_search_key(ev, ctrl, shift, cx),
+            AppTab::Settings => self.handle_settings_key(ev, cx),
+            AppTab::Folders | AppTab::Daemon => {
+                if ctrl && ks.key == "r" {
+                    self.refresh_snapshot(cx);
+                }
+            }
+        }
+    }
+
+    fn handle_search_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        ctrl: bool,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &ev.keystroke;
+        match ks.key.as_str() {
+            "up" => {
+                self.move_selection(-1, cx);
+                return;
+            }
+            "down" => {
+                self.move_selection(1, cx);
+                return;
+            }
+            "tab" => {
+                self.kind = next_kind_filter(self.kind, !shift);
+                self.semantic_key = None;
+                self.trigger_local_search(cx);
+                return;
+            }
+            "escape" => {
+                if !self.query.is_empty() || self.media.is_some() {
+                    self.query.clear();
+                    self.media = None;
+                    self.semantic_key = None;
+                    self.trigger_local_search(cx);
+                }
+                return;
+            }
+            "enter" => {
+                let needs_semantic = (self.mode != SearchMode::Keyword || self.media.is_some())
+                    && (!self.query.as_str().trim().is_empty() || self.media.is_some())
+                    && self.semantic_key.as_deref() != Some(self.current_semantic_key().as_str());
+                if needs_semantic {
+                    self.trigger_semantic_search(cx);
+                } else if let Some(hit) = self.selected_hit() {
+                    let ok = open_path(Path::new(&hit.path));
+                    self.set_banner(
+                        if ok { "Opened file" } else { "xdg-open failed" },
+                        !ok,
+                    );
+                    cx.notify();
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        if ctrl {
+            match ks.key.as_str() {
+                "m" | "t" => {
+                    self.mode = next_mode(self.mode);
+                    self.semantic_key = None;
+                    self.trigger_local_search(cx);
+                    return;
+                }
+                "f" => {
+                    self.pick_media_attachment(cx);
+                    return;
+                }
+                "o" => {
+                    if let Some(hit) = self.selected_hit() {
+                        let ok = open_parent_folder(Path::new(&hit.path));
+                        self.set_banner(
+                            if ok { "Opened folder" } else { "xdg-open failed" },
+                            !ok,
+                        );
+                        cx.notify();
+                    }
+                    return;
+                }
+                "y" => {
+                    if let Some(hit) = self.selected_hit() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(hit.path.clone()));
+                        self.set_banner("Copied path", false);
+                        cx.notify();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let clip = cx.read_from_clipboard().and_then(|c| c.text());
+        match self.query.handle_key_down(ev, clip.as_deref()) {
+            InputEdit::Changed => {
+                self.semantic_key = None;
+                self.trigger_local_search(cx);
+            }
+            InputEdit::CursorMoved => cx.notify(),
+            InputEdit::None => {}
+        }
+    }
+
+    fn handle_settings_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        if ev.keystroke.key == "tab" {
+            self.active_field = match self.active_field {
+                ActiveField::ApiKey => ActiveField::Rpm,
+                ActiveField::Rpm => ActiveField::Tpm,
+                ActiveField::Tpm => ActiveField::Rpd,
+                ActiveField::Rpd => ActiveField::Interval,
+                ActiveField::Interval => ActiveField::Concurrency,
+                _ => ActiveField::ApiKey,
+            };
+            cx.notify();
+            return;
+        }
+        if ev.keystroke.key == "enter" {
+            if self.active_field == ActiveField::ApiKey {
+                self.save_key_action(cx);
+            } else {
+                self.save_pacing_action(cx);
+            }
+            return;
+        }
+
+        let clip = cx.read_from_clipboard().and_then(|c| c.text());
+        let buf = match self.active_field {
+            ActiveField::ApiKey => &mut self.api_key_input,
+            ActiveField::Rpm => &mut self.rpm_input,
+            ActiveField::Tpm => &mut self.tpm_input,
+            ActiveField::Rpd => &mut self.rpd_input,
+            ActiveField::Interval => &mut self.interval_input,
+            ActiveField::Concurrency => &mut self.concurrency_input,
+            ActiveField::Search => return,
+        };
+        if buf.handle_key_down(ev, clip.as_deref()) != InputEdit::None {
+            cx.notify();
+        }
+    }
+
+    fn render_titlebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (dot_col, daemon_summary) = match &self.snapshot {
+            Some(s) => {
+                let st = if s.daemon.running {
+                    s.daemon.state.as_str()
+                } else {
+                    "stopped"
+                };
+                (
+                    daemon_status_color(s.daemon.running, &s.daemon.state),
+                    format!(
+                        "daemon {st} · {}/{} RPD",
+                        s.daemon.daily_calls_count, s.daemon.rpd_limit
+                    ),
+                )
+            }
+            None => (TEXT_MUTED, "initializing".into()),
+        };
+
+        div()
+            .w_full()
+            .h(px(38.0))
+            .px(px(14.0))
+            .bg(c(BG_SURFACE))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.start_window_move();
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded(px(2.0))
+                            .bg(c(ACCENT)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_PRIMARY))
+                            .child("gemseek"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .id("titlebar-daemon-pill")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(c(BG_ELEVATED))
+                            .border_1()
+                            .border_color(c(BORDER))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.switch_tab(AppTab::Daemon, cx);
+                            }))
+                            .child(status_dot(dot_col))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .child(daemon_summary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(win_btn("win-min", "—", |window, _| window.minimize_window()))
+                            .child(win_btn("win-full", "□", |window, _| {
+                                window.toggle_fullscreen();
+                            }))
+                            .child(win_btn("win-close", "×", |_, cx| cx.quit())),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let nav_item = |id: &'static str, shortcut: &'static str, label: &'static str, target: AppTab| {
+            let active = self.tab == target;
+            div()
+                .id(id)
+                .w_full()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(5.0))
+                .bg(if active { c(BG_SELECTED) } else { c(BG_SURFACE) })
+                .border_l_2()
+                .border_color(if active { c(ACCENT) } else { c(BG_SURFACE) })
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.switch_tab(target, cx);
+                }))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active {
+                            c(TEXT_PRIMARY)
+                        } else {
+                            c(TEXT_SECONDARY)
+                        })
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(c(TEXT_MUTED))
+                        .child(shortcut),
+                )
+        };
+
+        let (rpd_ratio, rpd_text, db_text, files_text) = match &self.snapshot {
+            Some(s) => {
+                let lim = s.daemon.rpd_limit.max(1) as f32;
+                let ratio = (s.daemon.daily_calls_count as f32 / lim).min(1.0);
+                let files: usize = s.status.files_by_kind.values().sum();
+                (
+                    ratio,
+                    format!("{}/{} RPD", s.daemon.daily_calls_count, s.daemon.rpd_limit),
+                    format_bytes(s.status.db_size_bytes),
+                    format!("{files} indexed files"),
+                )
+            }
+            None => (0.0, "0/950 RPD".into(), "0 B".into(), "0 files".into()),
+        };
+
+        div()
+            .w(px(188.0))
+            .h_full()
+            .flex_shrink_0()
+            .bg(c(BG_SURFACE))
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(nav_item("nav-search", "^1", "Search", AppTab::Search))
+                    .child(nav_item("nav-folders", "^2", "Folders", AppTab::Folders))
+                    .child(nav_item("nav-daemon", "^3", "Daemon & Usage", AppTab::Daemon))
+                    .child(nav_item("nav-settings", "^4", "Settings", AppTab::Settings)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .pt(px(10.0))
+                    .border_t_1()
+                    .border_color(c(BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .text_size(px(11.0))
+                            .text_color(c(TEXT_SECONDARY))
+                            .child("Daily Quota")
+                            .child(rpd_text),
+                    )
+                    .child(progress_bar(
+                        rpd_ratio,
+                        if rpd_ratio >= 0.95 {
+                            STATUS_WARN
+                        } else {
+                            ACCENT
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .text_size(px(11.0))
+                            .text_color(c(TEXT_MUTED))
+                            .child(files_text)
+                            .child(db_text),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_search_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut filter_bar = div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(8.0))
+            .bg(c(BG_SURFACE))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0));
+
+        let mut kind_pills = div().flex().flex_row().items_center().gap(px(5.0));
+        let all_opts: Vec<Option<FileKind>> = std::iter::once(None)
+            .chain(FileKind::ALL.into_iter().map(Some))
+            .collect();
+        for (i, opt) in all_opts.into_iter().enumerate() {
+            let active = self.kind == opt;
+            kind_pills = kind_pills.child(
+                div()
+                    .id(("ws-kind", i))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(if active { c(ACCENT_DIM) } else { c(BG_PILL) })
+                    .border_1()
+                    .border_color(if active { c(ACCENT) } else { c(BORDER) })
+                    .text_size(px(11.0))
+                    .text_color(if active {
+                        c(ACCENT)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.kind = opt;
+                        this.semantic_key = None;
+                        this.trigger_local_search(cx);
+                    }))
+                    .child(kind_filter_label(opt)),
+            );
+        }
+
+        let controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id("ws-btn-media")
+                    .px(px(9.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(c(BG_ELEVATED))
+                    .border_1()
+                    .border_color(c(BORDER_STRONG))
+                    .text_size(px(11.0))
+                    .text_color(c(TEXT_SECONDARY))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pick_media_attachment(cx);
+                    }))
+                    .child("+ Media"),
+            )
+            .child(
+                div()
+                    .id("ws-btn-chunks")
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(if self.chunks_mode {
+                        c(ACCENT_DIM)
+                    } else {
+                        c(BG_PILL)
+                    })
+                    .border_1()
+                    .border_color(if self.chunks_mode {
+                        c(ACCENT)
+                    } else {
+                        c(BORDER)
+                    })
+                    .text_size(px(11.0))
+                    .text_color(if self.chunks_mode {
+                        c(ACCENT)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.chunks_mode = !this.chunks_mode;
+                        this.semantic_key = None;
+                        this.trigger_local_search(cx);
+                    }))
+                    .child(if self.chunks_mode { "Chunks" } else { "Files" }),
+            )
+            .child(
+                div()
+                    .id("ws-btn-mode")
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(c(BG_PILL))
+                    .border_1()
+                    .border_color(c(BORDER_STRONG))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(TEXT_PRIMARY))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mode = next_mode(this.mode);
+                        this.semantic_key = None;
+                        this.trigger_local_search(cx);
+                    }))
+                    .child(mode_label(self.mode)),
+            );
+
+        filter_bar = filter_bar.child(kind_pills).child(controls);
+
+        let mut search_bar = div()
+            .w_full()
+            .h(px(48.0))
+            .px(px(16.0))
+            .bg(c(BG_CANVAS))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(ACCENT))
+                    .child("›"),
+            )
+            .child(self.query.render_inline(
+                "Search files, lyrics, quotes, concepts… (Enter for semantic search)",
+                true,
+                14.0,
+            ));
+
+        if let Some(att) = &self.media {
+            search_bar = search_bar.child(
+                div()
+                    .id("ws-clear-media")
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(c(ACCENT_DIM))
+                    .border_1()
+                    .border_color(c(ACCENT))
+                    .text_size(px(11.0))
+                    .text_color(c(ACCENT))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.media = None;
+                        this.semantic_key = None;
+                        this.trigger_local_search(cx);
+                    }))
+                    .child(format!("{} ×", att.short_label())),
+            );
+        }
+        if self.searching {
+            search_bar = search_bar.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(c(ACCENT))
+                    .child("searching…"),
+            );
+        }
+
+        // Results pane
+        let results_pane: AnyElement = if self.hits.is_empty() {
+            let msg = if self.query.is_empty() && self.media.is_none() {
+                "Type to filter offline instantly. Press Enter to run a Gemini semantic search."
+            } else if self.searching {
+                "Running semantic search…"
+            } else if self.mode == SearchMode::Keyword {
+                "No keyword matches."
+            } else {
+                "No instant keyword matches. Press Enter for semantic search."
+            };
+            div()
+                .w(px(390.0))
+                .h_full()
+                .flex_shrink_0()
+                .p(px(18.0))
+                .text_size(px(12.5))
+                .text_color(c(TEXT_MUTED))
+                .child(msg)
+                .into_any_element()
+        } else {
+            let mut list = div()
+                .id("ws-results-scroll")
+                .w(px(390.0))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .py(px(6.0))
+                .overflow_y_scroll()
+                .track_scroll(&self.results_scroll);
+
+            for (idx, hit) in self.hits.iter().enumerate() {
+                let sel = idx == self.selected;
+                let meta = if hit.matching_chunks > 1 {
+                    format!(
+                        "{} · {} · {} chunks",
+                        hit.locator,
+                        score_label(hit),
+                        hit.matching_chunks
+                    )
+                } else {
+                    format!("{} · {}", hit.locator, score_label(hit))
+                };
+                list = list.child(
+                    div()
+                        .id(("ws-row", idx))
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .bg(if sel { c(BG_SELECTED) } else { c(BG_CANVAS) })
+                        .border_l_2()
+                        .border_color(if sel { c(ACCENT) } else { c(BG_CANVAS) })
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.selected == idx {
+                                if let Some(h) = this.selected_hit() {
+                                    let _ = open_path(Path::new(&h.path));
+                                }
+                            } else {
+                                this.selected = idx;
+                                this.refresh_preview();
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(kind_badge(hit.kind.as_str()))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_size(px(13.0))
+                                        .font_weight(if sel {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(c(TEXT_PRIMARY))
+                                        .child(hit.rel_path.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pl(px(44.0))
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(c(TEXT_MUTED))
+                                .child(meta),
+                        ),
+                );
+            }
+            list.into_any_element()
+        };
+
+        // Preview pane
+        let preview_pane: AnyElement = match self.selected_hit() {
+            None => div()
+                .flex_1()
+                .h_full()
+                .p(px(22.0))
+                .text_size(px(12.5))
+                .text_color(c(TEXT_MUTED))
+                .child("Select a result to preview its content or thumbnail.")
+                .into_any_element(),
+            Some(hit) => {
+                let mut pane = div()
+                    .id("ws-preview-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .p(px(20.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .overflow_y_scroll();
+
+                pane = pane
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child(hit.rel_path.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(c(TEXT_MUTED))
+                                    .child(hit.path.clone()),
+                            )
+                            .child(
+                                div()
+                                    .pt(px(2.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(kind_badge(hit.kind.as_str()))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(c(TEXT_SECONDARY))
+                                            .child(format!(
+                                                "{} · {}",
+                                                hit.locator,
+                                                score_label(hit)
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("ws-open-file")
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(4.0))
+                                    .bg(c(ACCENT_DIM))
+                                    .border_1()
+                                    .border_color(c(ACCENT))
+                                    .text_size(px(12.0))
+                                    .text_color(c(ACCENT))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(h) = this.selected_hit() {
+                                            let ok = open_path(Path::new(&h.path));
+                                            this.set_banner(
+                                                if ok { "Opened file" } else { "xdg-open failed" },
+                                                !ok,
+                                            );
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Open File"),
+                            )
+                            .child(
+                                div()
+                                    .id("ws-open-folder")
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(4.0))
+                                    .bg(c(BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(c(BORDER_STRONG))
+                                    .text_size(px(12.0))
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(h) = this.selected_hit() {
+                                            let ok = open_parent_folder(Path::new(&h.path));
+                                            this.set_banner(
+                                                if ok {
+                                                    "Opened folder"
+                                                } else {
+                                                    "xdg-open failed"
+                                                },
+                                                !ok,
+                                            );
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Open Folder"),
+                            )
+                            .child(
+                                div()
+                                    .id("ws-copy-path")
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(4.0))
+                                    .bg(c(BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(c(BORDER_STRONG))
+                                    .text_size(px(12.0))
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(h) = this.selected_hit() {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                h.path.clone(),
+                                            ));
+                                            this.set_banner("Copied path", false);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Copy Path"),
+                            ),
+                    )
+                    .child(hairline_h());
+
+                if is_previewable_image(hit) {
+                    pane = pane.child(
+                        div()
+                            .w_full()
+                            .h(px(300.0))
+                            .rounded(px(4.0))
+                            .bg(c(BG_SURFACE))
+                            .border_1()
+                            .border_color(c(BORDER))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .overflow_hidden()
+                            .child(
+                                img(PathBuf::from(&hit.path))
+                                    .object_fit(ObjectFit::Contain)
+                                    .max_w_full()
+                                    .max_h(px(292.0)),
+                            ),
+                    );
+                }
+
+                if !self.preview_text.trim().is_empty() {
+                    pane = pane.child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(self.preview_text.clone()),
+                    );
+                }
+
+                pane.into_any_element()
+            }
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(search_bar)
+            .child(hairline_h())
+            .child(filter_bar)
+            .child(hairline_h())
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .child(results_pane)
+                    .child(hairline_v())
+                    .child(preview_pane),
+            )
+            .into_any_element()
+    }
+
+    fn render_folders_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut page = div()
+            .id("ws-folders-scroll")
+            .size_full()
+            .p(px(24.0))
+            .flex()
+            .flex_col()
+            .gap(px(20.0))
+            .overflow_y_scroll();
+
+        page = page.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(TEXT_PRIMARY))
+                                .child("Folders & Index"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(c(TEXT_MUTED))
+                                .child("Managed watch roots and indexed files by modality."),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("btn-add-folder")
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(4.0))
+                                .bg(c(ACCENT_DIM))
+                                .border_1()
+                                .border_color(c(ACCENT))
+                                .text_size(px(12.0))
+                                .text_color(c(ACCENT))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pick_watch_folder(cx);
+                                }))
+                                .child("+ Add Folder"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-rescan")
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(4.0))
+                                .bg(c(BG_ELEVATED))
+                                .border_1()
+                                .border_color(c(BORDER_STRONG))
+                                .text_size(px(12.0))
+                                .text_color(c(TEXT_SECONDARY))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_daemon_rescan(cx);
+                                }))
+                                .child("Rescan Now"),
+                        ),
+                ),
+        );
+
+        let Some(snap) = &self.snapshot else {
+            return page
+                .child(div().text_color(c(TEXT_MUTED)).child("Loading index…"))
+                .into_any_element();
+        };
+
+        // Watched roots list
+        let mut watch_box = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(section_heading("WATCHED FOLDERS"));
+
+        if snap.daemon.watch_roots.is_empty() {
+            watch_box = watch_box.child(
+                div()
+                    .p(px(14.0))
+                    .rounded(px(5.0))
+                    .bg(c(BG_SURFACE))
+                    .border_1()
+                    .border_color(c(BORDER))
+                    .text_size(px(12.5))
+                    .text_color(c(TEXT_MUTED))
+                    .child("No watched folders yet. Click + Add Folder to start background indexing."),
+            );
+        } else {
+            for (idx, root) in snap.daemon.watch_roots.iter().enumerate() {
+                let path_for_remove = root.path.clone();
+                watch_box = watch_box.child(
+                    div()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(5.0))
+                        .bg(c(BG_SURFACE))
+                        .border_1()
+                        .border_color(c(BORDER))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(c(TEXT_PRIMARY))
+                                        .truncate()
+                                        .child(root.path.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(c(TEXT_MUTED))
+                                        .child(format!(
+                                            "pdf-pages={} · audio={}s · video={}s · prune={}",
+                                            root.pdf_pages,
+                                            root.audio_secs,
+                                            root.video_secs,
+                                            root.prune
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("btn-rm-folder", idx))
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(4.0))
+                                .bg(c(BG_ELEVATED))
+                                .border_1()
+                                .border_color(c(BORDER_STRONG))
+                                .text_size(px(11.5))
+                                .text_color(c(TEXT_SECONDARY))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_folder(path_for_remove.clone(), cx);
+                                }))
+                                .child("Remove"),
+                        ),
+                );
+            }
+        }
+        page = page.child(watch_box);
+
+        // Modality breakdown table
+        let mut table = div()
+            .w_full()
+            .rounded(px(5.0))
+            .bg(c(BG_SURFACE))
+            .border_1()
+            .border_color(c(BORDER))
+            .flex()
+            .flex_col();
+
+        for (i, kind) in FileKind::ALL.into_iter().enumerate() {
+            let f_cnt = snap.status.files_by_kind.get(&kind).copied().unwrap_or(0);
+            let c_cnt = snap.status.chunks_by_kind.get(&kind).copied().unwrap_or(0);
+            if i > 0 {
+                table = table.child(hairline_h());
+            }
+            table = table.child(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(kind_badge(kind.as_str()))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child(kind.as_str()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(format!("{f_cnt} files · {c_cnt} chunks")),
+                    ),
+            );
+        }
+
+        page = page
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(section_heading("INDEXED MODALITIES"))
+                    .child(table),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(c(TEXT_MUTED))
+                    .child(format!(
+                        "Database: {} ({}) · Model: {} ({}d) · Pending cache: {} chunks",
+                        snap.status.db_path,
+                        format_bytes(snap.status.db_size_bytes),
+                        snap.status.model,
+                        snap.status.dimensions,
+                        snap.status.pending_cached_chunks
+                    )),
+            );
+
+        page.into_any_element()
+    }
+
+    fn render_daemon_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut page = div()
+            .size_full()
+            .p(px(24.0))
+            .flex()
+            .flex_col()
+            .gap(px(18.0));
+
+        let Some(snap) = &self.snapshot else {
+            return page
+                .child(div().text_color(c(TEXT_MUTED)).child("Loading daemon status…"))
+                .into_any_element();
+        };
+        let d = &snap.daemon;
+        let dot_col = daemon_status_color(d.running, &d.state);
+        let run_label = if d.running {
+            format!("{} (pid {})", d.state, d.pid.unwrap_or(0))
+        } else {
+            d.state.clone()
+        };
+
+        // Header + actions
+        page = page.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(status_dot(dot_col))
+                                .child(
+                                    div()
+                                        .text_size(px(16.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c(TEXT_PRIMARY))
+                                        .child(format!("Daemon · {run_label}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(c(TEXT_MUTED))
+                                .child(format!(
+                                    "Limits: {} RPM · {} TPM · {} RPD · concurrency {}",
+                                    d.rpm_limit, d.tpm_limit, d.rpd_limit, d.concurrency
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("btn-d-start")
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(4.0))
+                                .bg(c(ACCENT_DIM))
+                                .border_1()
+                                .border_color(c(ACCENT))
+                                .text_size(px(12.0))
+                                .text_color(c(ACCENT))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_daemon_action(DaemonControl::StartOrRestart, cx);
+                                }))
+                                .child(if d.running { "Restart" } else { "Start" }),
+                        )
+                        .child(
+                            div()
+                                .id("btn-d-stop")
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(4.0))
+                                .bg(c(BG_ELEVATED))
+                                .border_1()
+                                .border_color(c(BORDER_STRONG))
+                                .text_size(px(12.0))
+                                .text_color(c(TEXT_SECONDARY))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_daemon_action(DaemonControl::Stop, cx);
+                                }))
+                                .child("Stop"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-d-svc")
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(4.0))
+                                .bg(c(BG_ELEVATED))
+                                .border_1()
+                                .border_color(c(BORDER_STRONG))
+                                .text_size(px(12.0))
+                                .text_color(c(TEXT_SECONDARY))
+                                .cursor_pointer()
+                                .on_click(cx.listener({
+                                    let installed = snap.systemd_installed;
+                                    move |this, _, _, cx| {
+                                        let act = if installed {
+                                            DaemonControl::UninstallService
+                                        } else {
+                                            DaemonControl::InstallService
+                                        };
+                                        this.run_daemon_action(act, cx);
+                                    }
+                                }))
+                                .child(if snap.systemd_installed {
+                                    "Uninstall Service"
+                                } else {
+                                    "Install Service"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("btn-d-refresh")
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(4.0))
+                                .bg(c(BG_ELEVATED))
+                                .border_1()
+                                .border_color(c(BORDER_STRONG))
+                                .text_size(px(12.0))
+                                .text_color(c(TEXT_SECONDARY))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_snapshot(cx);
+                                }))
+                                .child("Refresh"),
+                        ),
+                ),
+        );
+
+        // Usage metrics strip
+        let rpd_ratio = if d.rpd_limit > 0 {
+            d.daily_calls_count as f32 / d.rpd_limit as f32
+        } else {
+            0.0
+        };
+        let mut metrics = div()
+            .w_full()
+            .p(px(16.0))
+            .rounded(px(5.0))
+            .bg(c(BG_SURFACE))
+            .border_1()
+            .border_color(c(BORDER))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(c(TEXT_PRIMARY))
+                            .child(format!(
+                                "Daily API Calls ({} PT): {} / {}",
+                                d.daily_calls_date, d.daily_calls_count, d.rpd_limit
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(c(TEXT_MUTED))
+                            .child(format!(
+                                "Total tokens: {} · Pending cache: {}",
+                                snap.status.total_tokens, d.pending_cached_chunks
+                            )),
+                    ),
+            )
+            .child(progress_bar(
+                rpd_ratio,
+                if rpd_ratio >= 0.95 {
+                    STATUS_WARN
+                } else {
+                    ACCENT
+                },
+            ));
+
+        if let Some(file) = &d.current_file {
+            let (cur, tot) = (
+                d.current_chunk.unwrap_or(0),
+                d.current_file_chunks.unwrap_or(0),
+            );
+            let file_ratio = if tot > 0 { cur as f32 / tot as f32 } else { 0.0 };
+            metrics = metrics
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .text_size(px(12.0))
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(format!("Current file: {file}"))
+                        .child(format!("{cur} / {tot} chunks")),
+                )
+                .child(progress_bar(file_ratio, STATUS_OK));
+        }
+
+        if let Some(resume_at) = d.resume_at {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|t| t.as_secs() as i64)
+                .unwrap_or(0);
+            if resume_at > now {
+                metrics = metrics.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(c(STATUS_WARN))
+                        .child(format!(
+                            "Paused — resumes in {}",
+                            format_eta(resume_at - now)
+                        )),
+                );
+            }
+        }
+
+        page = page.child(metrics);
+
+        // Log viewer
+        let mut logs = div()
+            .id("ws-logs-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(5.0))
+            .bg(c(BG_SURFACE))
+            .border_1()
+            .border_color(c(BORDER))
+            .overflow_y_scroll()
+            .track_scroll(&self.logs_scroll)
+            .flex()
+            .flex_col()
+            .gap(px(3.0));
+
+        if snap.log_lines.is_empty() {
+            logs = logs.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(c(TEXT_MUTED))
+                    .child("No daemon logs yet."),
+            );
+        } else {
+            for line in &snap.log_lines {
+                logs = logs.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(line.clone()),
+                );
+            }
+        }
+
+        page = page.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_heading("RECENT DAEMON LOGS (AUTO-REFRESHES EVERY 3S)"))
+                .child(logs),
+        );
+
+        page.into_any_element()
+    }
+
+    fn render_settings_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut page = div()
+            .id("ws-settings-scroll")
+            .size_full()
+            .p(px(24.0))
+            .flex()
+            .flex_col()
+            .gap(px(22.0))
+            .overflow_y_scroll();
+
+        let (key_status, tools_str) = match &self.snapshot {
+            Some(s) => {
+                let k = match &s.status.api_key_masked {
+                    Some(m) => format!("{m} ({})", key_source_label(s.status.api_key_source)),
+                    None => "Not configured".into(),
+                };
+                let t = if s.status.detected_tools.is_empty() {
+                    "none".into()
+                } else {
+                    s.status.detected_tools.join(", ")
+                };
+                (k, t)
+            }
+            None => ("Unknown".into(), "none".into()),
+        };
+
+        page = page.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(TEXT_PRIMARY))
+                        .child("Settings & Credentials"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(c(TEXT_MUTED))
+                        .child("Click any field to edit, Tab to move between fields, Enter to save."),
+                ),
+        );
+
+        // API Key section
+        page = page.child(
+            div()
+                .w_full()
+                .p(px(16.0))
+                .rounded(px(5.0))
+                .bg(c(BG_SURFACE))
+                .border_1()
+                .border_color(c(BORDER))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(section_heading("GEMINI API KEY"))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(format!("Active key: {key_status}")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("field-api-key")
+                                .flex_1()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_field = ActiveField::ApiKey;
+                                    cx.notify();
+                                }))
+                                .child(self.api_key_input.render_field(
+                                    "Paste Gemini API key (Ctrl+V)…",
+                                    self.active_field == ActiveField::ApiKey,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("btn-save-key")
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(4.0))
+                                .bg(c(ACCENT_DIM))
+                                .border_1()
+                                .border_color(c(ACCENT))
+                                .text_size(px(12.0))
+                                .text_color(c(ACCENT))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_key_action(cx);
+                                }))
+                                .child("Save Key"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-clear-key")
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(4.0))
+                                .bg(c(BG_ELEVATED))
+                                .border_1()
+                                .border_color(c(BORDER_STRONG))
+                                .text_size(px(12.0))
+                                .text_color(c(TEXT_SECONDARY))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_key_action(cx);
+                                }))
+                                .child("Clear"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(c(TEXT_MUTED))
+                        .child(format!(
+                            "Stored locally with 0600 permissions at {}",
+                            self.config_path.display()
+                        )),
+                ),
+        );
+
+        // Rate limits & pacing
+        let labeled_field = |id: &'static str,
+                             label: &'static str,
+                             buf: &TextBuffer,
+                             field: ActiveField,
+                             cx: &mut Context<Self>| {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .id(id)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.active_field = field;
+                            cx.notify();
+                        }))
+                        .child(buf.render_field("0", self.active_field == field)),
+                )
+        };
+
+        page = page.child(
+            div()
+                .w_full()
+                .p(px(16.0))
+                .rounded(px(5.0))
+                .bg(c(BG_SURFACE))
+                .border_1()
+                .border_color(c(BORDER))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(section_heading("RATE LIMITING & DAEMON PACING (0 = UNLIMITED)"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(12.0))
+                        .child(labeled_field(
+                            "field-rpm",
+                            "RPM Limit",
+                            &self.rpm_input,
+                            ActiveField::Rpm,
+                            cx,
+                        ))
+                        .child(labeled_field(
+                            "field-tpm",
+                            "TPM Limit",
+                            &self.tpm_input,
+                            ActiveField::Tpm,
+                            cx,
+                        ))
+                        .child(labeled_field(
+                            "field-rpd",
+                            "Daily RPD Limit",
+                            &self.rpd_input,
+                            ActiveField::Rpd,
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(12.0))
+                        .child(labeled_field(
+                            "field-int",
+                            "Rescan Interval (secs)",
+                            &self.interval_input,
+                            ActiveField::Interval,
+                            cx,
+                        ))
+                        .child(labeled_field(
+                            "field-conc",
+                            "Concurrency (1..32)",
+                            &self.concurrency_input,
+                            ActiveField::Concurrency,
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("btn-save-pacing")
+                                .px(px(14.0))
+                                .py(px(6.0))
+                                .rounded(px(4.0))
+                                .bg(c(ACCENT_DIM))
+                                .border_1()
+                                .border_color(c(ACCENT))
+                                .text_size(px(12.0))
+                                .text_color(c(ACCENT))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_pacing_action(cx);
+                                }))
+                                .child("Save & Apply"),
+                        ),
+                ),
+        );
+
+        // Environment info
+        page = page.child(
+            div()
+                .w_full()
+                .p(px(16.0))
+                .rounded(px(5.0))
+                .bg(c(BG_SURFACE))
+                .border_1()
+                .border_color(c(BORDER))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_heading("ENVIRONMENT & SHORTCUTS"))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(format!("Detected external tools: {tools_str}")),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(format!("Index database: {}", self.db_path.display())),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(c(TEXT_MUTED))
+                        .child("Quick Launcher shortcut: Alt+Space (gemseek-gui --launcher) · Fullscreen: F11"),
+                ),
+        );
+
+        page.into_any_element()
+    }
+
+    fn render_footer(&self) -> AnyElement {
+        let banner_el: AnyElement = match &self.banner {
+            Some((msg, is_err)) => div()
+                .text_size(px(11.5))
+                .text_color(if *is_err { c(STATUS_WARN) } else { c(ACCENT) })
+                .child(msg.clone())
+                .into_any_element(),
+            None => div().into_any_element(),
+        };
+
+        div()
+            .w_full()
+            .h(px(30.0))
+            .px(px(14.0))
+            .bg(c(BG_SURFACE))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(key_hint("^1–4", "Switch View"))
+                    .child(key_hint("↵", "Search / Open"))
+                    .child(key_hint("^F", "Attach Media"))
+                    .child(key_hint("F11", "Fullscreen")),
+            )
+            .child(banner_el)
+            .into_any_element()
+    }
+}
+
+impl Render for WorkspaceView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match self.tab {
+            AppTab::Search => self.render_search_tab(cx),
+            AppTab::Folders => self.render_folders_tab(cx),
+            AppTab::Daemon => self.render_daemon_tab(cx),
+            AppTab::Settings => self.render_settings_tab(cx),
+        };
+
+        div()
+            .id("workspace-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .size_full()
+            .bg(c(BG_CANVAS))
+            .border_1()
+            .border_color(c(BORDER))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(self.render_titlebar(cx))
+            .child(hairline_h())
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .child(self.render_sidebar(cx))
+                    .child(hairline_v())
+                    .child(div().flex_1().min_w_0().h_full().child(content)),
+            )
+            .child(hairline_h())
+            .child(self.render_footer())
+    }
+}
+
+fn win_btn(
+    id: &'static str,
+    label: &'static str,
+    action: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .w(px(24.0))
+        .h(px(22.0))
+        .rounded(px(3.0))
+        .bg(c(BG_ELEVATED))
+        .border_1()
+        .border_color(c(BORDER))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.5))
+        .text_color(c(TEXT_SECONDARY))
+        .cursor_pointer()
+        .on_click(move |_, window, cx| action(window, cx))
+        .child(label)
+        .into_any_element()
+}

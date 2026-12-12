@@ -141,6 +141,18 @@ gemseek search "broad topic" --min-score 0
 gemseek search "database migrations" --json
 ```
 
+### Interactive TUI & Native GPUI Desktop App
+
+- **Terminal TUI (`gemseek tui`):** Fast Raycast-style terminal search built with `ratatui`. Typing runs instant offline FTS5 search (0 API calls); press `Enter` to run 1 Gemini semantic search, `↑`/`↓` + `Enter` to open the file (`xdg-open`), `Tab` to filter by modality, `Ctrl+T` to switch mode, `Ctrl+O` to open folder, `Ctrl+Y` to copy path, `Esc` to quit.
+- **Raycast-style Quick Launcher (`gemseek-gui --launcher`):** Centered floating native GPUI command bar (Wayland + Vulkan, 0 MB RAM / 0% CPU when closed). Bind to a desktop shortcut such as `Alt+Space`; press `Ctrl+,` to open the full app.
+- **Full Desktop App (`gemseek-gui`):** Fullscreen-capable (`F11`) desktop workspace with Search (including real image thumbnails and media query attachment), Folders & Index management, live Daemon & Usage monitor + logs, and Settings & API Key management.
+
+```bash
+gemseek tui                          # interactive terminal command bar
+gemseek-gui --launcher               # Raycast-style floating quick search
+gemseek-gui                          # full desktop workspace window
+```
+
 ### Status, Cleanup, and Auth
 
 ```bash

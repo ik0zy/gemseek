@@ -1,4 +1,5 @@
-//! Compact floating Raycast-style command bar (`gemseek-gui --launcher`).
+//! Raycast / GNOME Spotlight-style floating quick launcher (`gemseek-gui --launcher`).
+//! Native Adwaita Dark cool-charcoal palette with `Adwaita Sans` / `Adwaita Mono` typography.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,9 +26,10 @@ use crate::state::{
 };
 use crate::text_input::{InputEdit, TextBuffer};
 use crate::theme::{
-    ACCENT, ACCENT_DIM, BG_CANVAS, BG_ELEVATED, BG_HOVER, BG_PILL, BG_SELECTED, BG_SURFACE,
-    BORDER, BORDER_STRONG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c, daemon_status_color,
-    hairline_h, hairline_v, key_hint, kind_badge, status_dot,
+    ACCENT, ACCENT_HOVER, ACCENT_TEXT, ACCENT_TINT, BG_CARD, BG_ELEVATED, BG_HOVER, BG_INPUT,
+    BG_SELECTED, BG_SIDEBAR, BG_WINDOW, BORDER, BORDER_STRONG, FONT_MONO, FONT_UI, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, c, daemon_status_color, hairline_h, hairline_v, key_hint,
+    kind_badge, kind_dot, split_rel_path, status_dot,
 };
 
 const LAUNCHER_LIMIT: usize = 30;
@@ -74,13 +76,8 @@ impl LauncherView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        let snapshot = load_snapshot_light(
-            &db_path,
-            &config_path,
-            req_model.as_deref(),
-            req_dim,
-        )
-        .ok();
+        let snapshot =
+            load_snapshot_light(&db_path, &config_path, req_model.as_deref(), req_dim).ok();
 
         Self {
             db_path,
@@ -147,7 +144,6 @@ impl LauncherView {
             .map(|m| format_bytes(m.len()));
         self.preview_for = want;
 
-        // Immediately display direct image files; generate PDF/video thumbnails off-thread.
         self.thumb_seq = self.thumb_seq.wrapping_add(1);
         let seq = self.thumb_seq;
         let Some(hit) = self.selected_hit().cloned() else {
@@ -338,7 +334,8 @@ impl LauncherView {
                         this.semantic_key = Some(key);
                         if this.hits.is_empty() {
                             this.notice = Some(
-                                "No semantic matches above noise threshold (Ctrl+B for all).".into(),
+                                "No semantic matches above noise threshold (Ctrl+B for all)."
+                                    .into(),
                             );
                         }
                         this.refresh_preview(cx);
@@ -407,7 +404,7 @@ impl LauncherView {
     fn copy_selected_path(&mut self, cx: &mut Context<Self>) {
         if let Some(hit) = self.selected_hit() {
             cx.write_to_clipboard(ClipboardItem::new_string(hit.path.clone()));
-            self.notice = Some("Copied path".into());
+            self.notice = Some("Copied full path".into());
             cx.notify();
         }
     }
@@ -526,42 +523,48 @@ impl LauncherView {
 
         let mut bar = div()
             .w_full()
-            .h(px(52.0))
-            .px(px(16.0))
-            .bg(c(BG_SURFACE))
+            .h(px(60.0))
+            .px(px(18.0))
+            .bg(c(BG_SIDEBAR))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(12.0))
             .on_mouse_down(MouseButton::Left, |_, window, _| {
                 window.start_window_move();
             })
             .child(
                 div()
-                    .text_size(px(16.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(ACCENT))
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded(px(6.0))
+                    .bg(c(ACCENT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .line_height(gpui::relative(1.0))
+                    .text_color(c(TEXT_PRIMARY))
                     .flex_shrink_0()
-                    .child("›"),
+                    .child("◆"),
             )
             .child(self.query.render_inline(
-                "Search files, lyrics, quotes, concepts…",
+                "Search files, code, lyrics, quotes…",
                 true,
-                15.0,
+                16.5,
             ));
 
         if let Some(att) = &self.media {
             bar = bar.child(
                 div()
                     .id("clear-media-chip")
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
-                    .bg(c(ACCENT_DIM))
-                    .border_1()
-                    .border_color(c(ACCENT))
-                    .text_size(px(11.0))
-                    .text_color(c(ACCENT))
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(c(ACCENT_TINT))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(ACCENT_TEXT))
                     .cursor_pointer()
                     .flex_shrink_0()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -577,31 +580,31 @@ impl LauncherView {
         if self.searching {
             bar = bar.child(
                 div()
-                    .text_size(px(11.0))
-                    .text_color(c(ACCENT))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(ACCENT_TEXT))
                     .flex_shrink_0()
-                    .child("searching…"),
+                    .child("Searching…"),
             );
         } else if !self.query.is_empty() || self.media.is_some() {
             bar = bar.child(
                 div()
                     .id("launcher-search-btn")
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
-                    .bg(c(ACCENT_DIM))
-                    .border_1()
-                    .border_color(c(ACCENT))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c(ACCENT))
+                    .px(px(12.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .bg(c(ACCENT))
+                    .hover(|s| s.bg(c(ACCENT_HOVER)))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(TEXT_PRIMARY))
                     .cursor_pointer()
                     .flex_shrink_0()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.trigger_semantic_search(cx);
                     }))
-                    .child("Search ↵"),
+                    .child("Search"),
             );
         }
 
@@ -609,17 +612,15 @@ impl LauncherView {
             .child(
                 div()
                     .id("launcher-mode-pill")
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
-                    .bg(c(BG_PILL))
-                    .border_1()
-                    .border_color(c(BORDER_STRONG))
-                    .text_size(px(10.5))
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(c(BG_ELEVATED))
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(c(TEXT_SECONDARY))
                     .cursor_pointer()
-                    .hover(|s| s.bg(c(BG_HOVER)))
                     .flex_shrink_0()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -632,29 +633,23 @@ impl LauncherView {
             .child(
                 div()
                     .id("launcher-kind-pill")
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
                     .bg(if self.kind.is_some() {
-                        c(ACCENT_DIM)
+                        c(ACCENT_TINT)
                     } else {
-                        c(BG_PILL)
+                        c(BG_ELEVATED)
                     })
-                    .border_1()
-                    .border_color(if self.kind.is_some() {
-                        c(ACCENT)
-                    } else {
-                        c(BORDER_STRONG)
-                    })
-                    .text_size(px(10.5))
+                    .hover(|s| s.bg(if self.kind.is_some() { c(ACCENT_TINT) } else { c(BG_HOVER) }))
+                    .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if self.kind.is_some() {
-                        c(ACCENT)
+                        c(ACCENT_TEXT)
                     } else {
                         c(TEXT_SECONDARY)
                     })
                     .cursor_pointer()
-                    .hover(|s| s.bg(if self.kind.is_some() { c(ACCENT_DIM) } else { c(BG_HOVER) }))
                     .flex_shrink_0()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -673,23 +668,23 @@ impl LauncherView {
             let empty_msg = if let Some(note) = &self.notice {
                 note.clone()
             } else if self.query.is_empty() && self.media.is_none() {
-                "Type to filter offline instantly. Press Enter for Gemini semantic search."
+                "Type to filter offline instantly.\nPress Enter for Gemini semantic search."
                     .to_string()
             } else if self.searching {
                 "Running semantic search…".to_string()
             } else if self.mode == SearchMode::Keyword {
                 "No keyword matches.".to_string()
             } else {
-                "No instant keyword matches. Press Enter for semantic search.".to_string()
+                "No instant keyword matches.\nPress Enter for Gemini semantic search.".to_string()
             };
             return div()
-                .w(px(360.0))
+                .w(px(340.0))
                 .h_full()
-                .p(px(16.0))
+                .p(px(20.0))
                 .flex_shrink_0()
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(13.0))
                         .text_color(c(TEXT_MUTED))
                         .child(empty_msg),
                 )
@@ -698,37 +693,35 @@ impl LauncherView {
 
         let mut list = div()
             .id("launcher-results-scroll")
-            .w(px(360.0))
+            .w(px(340.0))
             .h_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .py(px(6.0))
+            .p(px(10.0))
+            .gap(px(3.0))
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle);
 
         for (idx, hit) in self.hits.iter().enumerate() {
             let is_sel = idx == self.selected;
-            let meta = if hit.matching_chunks > 1 {
-                format!(
-                    "{} · {} · {} chunks",
-                    hit.locator,
-                    score_label(hit),
-                    hit.matching_chunks
-                )
-            } else {
-                format!("{} · {}", hit.locator, score_label(hit))
-            };
+            let (name, parent_dir) = split_rel_path(&hit.rel_path);
+            let mut meta_parts = Vec::new();
+            if !parent_dir.is_empty() {
+                meta_parts.push(parent_dir);
+            }
+            meta_parts.push(hit.locator.clone());
+            meta_parts.push(score_label(hit));
+            let meta = meta_parts.join(" · ");
 
             list = list.child(
                 div()
                     .id(("launcher-row", idx))
                     .w_full()
                     .px(px(12.0))
-                    .py(px(7.0))
-                    .bg(if is_sel { c(BG_SELECTED) } else { c(BG_CANVAS) })
-                    .border_l_2()
-                    .border_color(if is_sel { c(ACCENT) } else { c(BG_CANVAS) })
+                    .py(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(if is_sel { c(BG_SELECTED) } else { c(BG_WINDOW) })
                     .hover(move |s| {
                         if is_sel {
                             s.bg(c(BG_SELECTED))
@@ -739,7 +732,7 @@ impl LauncherView {
                     .cursor_pointer()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(3.0))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let now = Instant::now();
                         let is_double = this.last_row_click.is_some_and(|(prev, at)| {
@@ -762,28 +755,32 @@ impl LauncherView {
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
-                            .child(kind_badge(hit.kind.as_str()))
+                            .child(kind_dot(hit.kind.as_str()))
                             .child(
                                 div()
                                     .min_w_0()
                                     .flex_1()
                                     .truncate()
-                                    .text_size(px(12.5))
+                                    .text_size(px(13.5))
                                     .font_weight(if is_sel {
-                                        FontWeight::MEDIUM
+                                        FontWeight::SEMIBOLD
                                     } else {
-                                        FontWeight::NORMAL
+                                        FontWeight::MEDIUM
                                     })
                                     .text_color(c(TEXT_PRIMARY))
-                                    .child(hit.rel_path.clone()),
+                                    .child(name),
                             ),
                     )
                     .child(
                         div()
-                            .pl(px(42.0))
+                            .pl(px(15.0))
                             .truncate()
-                            .text_size(px(11.0))
-                            .text_color(c(TEXT_MUTED))
+                            .text_size(px(11.5))
+                            .text_color(if is_sel {
+                                c(TEXT_SECONDARY)
+                            } else {
+                                c(TEXT_MUTED)
+                            })
                             .child(meta),
                     ),
             );
@@ -797,43 +794,38 @@ impl LauncherView {
             return div()
                 .flex_1()
                 .h_full()
-                .p(px(18.0))
+                .p(px(22.0))
                 .flex()
                 .flex_col()
-                .justify_between()
+                .gap(px(8.0))
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(TEXT_PRIMARY))
+                        .child("Gemseek Quick Search"),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(c(TEXT_MUTED))
                         .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(c(TEXT_SECONDARY))
-                                .child("gemseek"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(c(TEXT_MUTED))
-                                .child(
-                                    "Offline keyword search runs locally as you type with zero API calls. Press Enter to run a Gemini multimodal semantic search across PDFs, images, audio, video, docs, and code.",
-                                ),
+                            "Offline keyword search runs locally with zero API calls. Press Enter for Gemini multimodal search across PDFs, images, audio, video, docs, and code.",
                         ),
                 )
                 .into_any_element();
         };
 
+        let (name, _) = split_rel_path(&hit.rel_path);
         let mut pane = div()
             .id("launcher-preview-scroll")
             .flex_1()
             .min_w_0()
             .h_full()
-            .p(px(16.0))
+            .p(px(18.0))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(12.0))
             .overflow_y_scroll();
 
         pane = pane
@@ -841,23 +833,25 @@ impl LauncherView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
+                    .gap(px(4.0))
                     .child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(TEXT_PRIMARY))
-                            .child(hit.rel_path.clone()),
+                            .child(name),
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .font_family(FONT_MONO)
+                            .text_size(px(11.5))
                             .text_color(c(TEXT_MUTED))
+                            .truncate()
                             .child(hit.path.clone()),
                     )
                     .child(
                         div()
-                            .pt(px(2.0))
+                            .pt(px(4.0))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -865,7 +859,7 @@ impl LauncherView {
                             .child(kind_badge(hit.kind.as_str()))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.0))
                                     .text_color(c(TEXT_SECONDARY))
                                     .child(match &self.preview_file_size {
                                         Some(sz) => {
@@ -876,15 +870,71 @@ impl LauncherView {
                             ),
                     ),
             )
-            .child(hairline_h());
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("launcher-btn-open")
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .rounded(px(7.0))
+                            .bg(c(ACCENT))
+                            .hover(|s| s.bg(c(ACCENT_HOVER)))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_selected_and_quit(cx);
+                            }))
+                            .child("Open"),
+                    )
+                    .child(
+                        div()
+                            .id("launcher-btn-folder")
+                            .px(px(11.0))
+                            .py(px(5.0))
+                            .rounded(px(7.0))
+                            .bg(c(BG_CARD))
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .text_size(px(12.0))
+                            .text_color(c(TEXT_SECONDARY))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_selected_folder_and_quit(cx);
+                            }))
+                            .child("Folder"),
+                    )
+                    .child(
+                        div()
+                            .id("launcher-btn-copy")
+                            .px(px(11.0))
+                            .py(px(5.0))
+                            .rounded(px(7.0))
+                            .bg(c(BG_CARD))
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .text_size(px(12.0))
+                            .text_color(c(TEXT_SECONDARY))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.copy_selected_path(cx);
+                            }))
+                            .child("Copy Path"),
+                    ),
+            );
 
         if let Some(thumb) = &self.thumb_path {
             pane = pane.child(
                 div()
                     .w_full()
-                    .h(px(200.0))
-                    .rounded(px(4.0))
-                    .bg(c(BG_SURFACE))
+                    .h(px(210.0))
+                    .p(px(8.0))
+                    .rounded(px(10.0))
+                    .bg(c(BG_INPUT))
                     .border_1()
                     .border_color(c(BORDER))
                     .flex()
@@ -895,7 +945,7 @@ impl LauncherView {
                         img(thumb.clone())
                             .object_fit(ObjectFit::Contain)
                             .max_w_full()
-                            .max_h(px(196.0)),
+                            .max_h(px(194.0)),
                     ),
             );
         }
@@ -903,72 +953,18 @@ impl LauncherView {
         if !self.preview_text.trim().is_empty() {
             pane = pane.child(
                 div()
-                    .flex_1()
+                    .w_full()
+                    .p(px(14.0))
+                    .rounded(px(10.0))
+                    .bg(c(BG_INPUT))
+                    .border_1()
+                    .border_color(c(BORDER))
+                    .font_family(FONT_MONO)
                     .text_size(px(12.0))
                     .text_color(c(TEXT_SECONDARY))
                     .child(self.preview_text.clone()),
             );
         }
-
-        pane = pane.child(
-            div()
-                .pt(px(6.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .id("launcher-btn-open")
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(4.0))
-                        .bg(c(ACCENT_DIM))
-                        .border_1()
-                        .border_color(c(ACCENT))
-                        .text_size(px(11.5))
-                        .text_color(c(ACCENT))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_selected_and_quit(cx);
-                        }))
-                        .child("Open"),
-                )
-                .child(
-                    div()
-                        .id("launcher-btn-folder")
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(4.0))
-                        .bg(c(BG_ELEVATED))
-                        .border_1()
-                        .border_color(c(BORDER_STRONG))
-                        .text_size(px(11.5))
-                        .text_color(c(TEXT_SECONDARY))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_selected_folder_and_quit(cx);
-                        }))
-                        .child("Folder"),
-                )
-                .child(
-                    div()
-                        .id("launcher-btn-copy")
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(4.0))
-                        .bg(c(BG_ELEVATED))
-                        .border_1()
-                        .border_color(c(BORDER_STRONG))
-                        .text_size(px(11.5))
-                        .text_color(c(TEXT_SECONDARY))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.copy_selected_path(cx);
-                        }))
-                        .child("Copy Path"),
-                ),
-        );
 
         pane.into_any_element()
     }
@@ -978,12 +974,12 @@ impl LauncherView {
             Some(snap) => {
                 let col = daemon_status_color(snap.daemon.running, &snap.daemon.state);
                 let files: usize = snap.status.files_by_kind.values().sum();
+                let files_lbl = if files == 1 { "file" } else { "files" };
                 let st = if snap.daemon.running {
                     snap.daemon.state.as_str()
                 } else {
                     "stopped"
                 };
-                let files_lbl = if files == 1 { "file" } else { "files" };
                 (
                     col,
                     format!(
@@ -992,14 +988,14 @@ impl LauncherView {
                     ),
                 )
             }
-            None => (TEXT_MUTED, "no index yet".to_string()),
+            None => (TEXT_MUTED, "No index yet".to_string()),
         };
 
         div()
             .w_full()
-            .h(px(34.0))
-            .px(px(14.0))
-            .bg(c(BG_SURFACE))
+            .h(px(38.0))
+            .px(px(16.0))
+            .bg(c(BG_SIDEBAR))
             .flex()
             .flex_row()
             .items_center()
@@ -1009,34 +1005,34 @@ impl LauncherView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(12.0))
+                    .gap(px(14.0))
                     .child(key_hint("↵", "Search / Open"))
                     .child(key_hint("Tab", "Kind"))
-                    .child(key_hint("^M", "Mode"))
+                    .child(key_hint("^T", "Mode"))
                     .child(key_hint("^F", "Media"))
-                    .child(key_hint("^,", "App"))
-                    .child(key_hint("Esc", "Close")),
+                    .child(key_hint("^,", "Full App")),
             )
             .child(
                 div()
                     .id("launcher-open-full")
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(3.0))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .hover(|s| s.bg(c(BG_HOVER)))
                     .cursor_pointer()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(7.0))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_full_app_and_quit(cx);
                     }))
                     .child(status_dot(dot_color))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(11.5))
                             .text_color(if self.notice.is_some() {
-                                c(ACCENT)
+                                c(ACCENT_TEXT)
                             } else {
                                 c(TEXT_MUTED)
                             })
@@ -1054,10 +1050,11 @@ impl Render for LauncherView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
-            .bg(c(BG_CANVAS))
+            .font_family(FONT_UI)
+            .bg(c(BG_WINDOW))
             .border_1()
             .border_color(c(BORDER_STRONG))
-            .rounded(px(8.0))
+            .rounded(px(14.0))
             .overflow_hidden()
             .flex()
             .flex_col()

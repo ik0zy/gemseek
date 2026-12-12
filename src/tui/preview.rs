@@ -17,19 +17,19 @@ use ratatui::text::{Line, Span};
 use crate::desktop::{format_bytes, is_previewable_image_path, read_line_window};
 use crate::types::{FileKind, SearchHit};
 
-const CANVAS_RGB: (u8, u8, u8) = (0x11, 0x12, 0x14);
-const TEXT_PRIMARY: Color = Color::Rgb(0xEC, 0xEE, 0xF2);
-const TEXT_CODE: Color = Color::Rgb(0xCD, 0xD2, 0xDC);
-const TEXT_SECONDARY: Color = Color::Rgb(0x9E, 0xA5, 0xB2);
-const TEXT_MUTED: Color = Color::Rgb(0x65, 0x6C, 0x78);
-const BORDER: Color = Color::Rgb(0x2B, 0x2F, 0x38);
-const ACCENT: Color = Color::Rgb(0xE2, 0xA8, 0x57);
-const MATCH_FG: Color = Color::Rgb(0xF8, 0xCF, 0x8A);
-const MATCH_BG: Color = Color::Rgb(0x36, 0x29, 0x18);
-const SYN_KEYWORD: Color = Color::Rgb(0x8D, 0xAF, 0xD6);
-const SYN_STRING: Color = Color::Rgb(0x82, 0xAE, 0x8E);
-const SYN_NUMBER: Color = Color::Rgb(0xD6, 0xA8, 0x68);
-const SYN_COMMENT: Color = Color::Rgb(0x67, 0x70, 0x7E);
+const CANVAS_RGB: (u8, u8, u8) = (0x1E, 0x1E, 0x22);
+const TEXT_PRIMARY: Color = Color::Reset;
+const TEXT_CODE: Color = Color::Rgb(0xD8, 0xDE, 0xE9);
+const TEXT_SECONDARY: Color = Color::Rgb(0xAB, 0xB2, 0xBF);
+const TEXT_MUTED: Color = Color::Rgb(0x6B, 0x73, 0x82);
+const BORDER: Color = Color::Rgb(0x42, 0x48, 0x54);
+const ACCENT: Color = Color::Rgb(0x62, 0xA0, 0xEA);
+const MATCH_FG: Color = Color::Rgb(0xFA, 0xE3, 0x8C);
+const MATCH_BG: Color = Color::Rgb(0x28, 0x3A, 0x52);
+const SYN_KEYWORD: Color = Color::Rgb(0x78, 0xAE, 0xED);
+const SYN_STRING: Color = Color::Rgb(0x73, 0xD2, 0x97);
+const SYN_NUMBER: Color = Color::Rgb(0xFF, 0xA3, 0x48);
+const SYN_COMMENT: Color = Color::Rgb(0x6B, 0x73, 0x82);
 
 const CONTEXT_LINES_BEFORE: usize = 6;
 const MAX_PREVIEW_LINES: usize = 160;
@@ -94,12 +94,13 @@ impl VisualPreviewCache {
     }
 }
 
-/// Returns true if a hit supports async visual frame rendering in the terminal.
+/// Returns true if a hit supports crisp in-terminal half-block visual rendering (photos/images
+/// and video frames — PDFs stay clean readable text in terminal while GUI renders high-DPI pages).
 pub fn supports_visual_preview(hit: &SearchHit) -> bool {
     let p = Path::new(&hit.path);
     match hit.kind {
         FileKind::Image => is_previewable_image_path(p),
-        FileKind::Video | FileKind::Pdf => p.exists(),
+        FileKind::Video => p.exists(),
         _ => false,
     }
 }

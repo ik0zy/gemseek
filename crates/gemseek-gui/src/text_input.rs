@@ -2,7 +2,9 @@
 
 use gpui::{AnyElement, Div, IntoElement, KeyDownEvent, ParentElement, Styled, div, px};
 
-use crate::theme::{ACCENT, BG_ELEVATED, BORDER_STRONG, TEXT_MUTED, TEXT_PRIMARY, c};
+use crate::theme::{
+    ACCENT, BG_INPUT, BORDER, FONT_UI, TEXT_MUTED, TEXT_PRIMARY, c,
+};
 
 /// Result of feeding a `KeyDownEvent` into a `TextBuffer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,7 +367,7 @@ impl TextBuffer {
         }
     }
 
-    /// Renders an inline text run with an amber 1.5px caret when focused.
+    /// Renders an inline text run with an Adwaita Blue 1.5px caret when focused.
     pub fn render_inline(&self, placeholder: &str, focused: bool, font_size: f32) -> AnyElement {
         let caret = || {
             div()
@@ -418,20 +420,21 @@ impl TextBuffer {
         row.into_any_element()
     }
 
-    /// Renders a bordered form input box for Settings fields.
+    /// Renders a clean Libadwaita-style recessed form input box for Settings fields.
     pub fn render_field(&self, placeholder: &str, focused: bool) -> Div {
         div()
             .w_full()
-            .h(px(32.0))
-            .px(px(10.0))
-            .rounded(px(4.0))
-            .bg(c(BG_ELEVATED))
+            .h(px(36.0))
+            .px(px(12.0))
+            .rounded(px(8.0))
+            .bg(c(BG_INPUT))
             .border_1()
-            .border_color(if focused { c(ACCENT) } else { c(BORDER_STRONG) })
+            .border_color(if focused { c(ACCENT) } else { c(BORDER) })
+            .font_family(FONT_UI)
             .flex()
             .items_center()
             .cursor_text()
-            .child(self.render_inline(placeholder, focused, 12.5))
+            .child(self.render_inline(placeholder, focused, 13.5))
     }
 }
 

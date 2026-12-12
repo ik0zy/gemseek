@@ -1,6 +1,7 @@
-//! Obsidian-themed Ratatui renderer for `gemseek tui`.
-//! Populates a fresh [`HitMap`] on every frame so mouse click, drag, and wheel hit-testing
-//! always match exact rendered layout rectangles across every terminal size (`80×24` to ultrawide).
+//! Native Yazi / Television / Helix-inspired Ratatui renderer for `gemseek tui`.
+//! Uses `Color::Reset` so it blends seamlessly with the user's native terminal background,
+//! smooth `BorderType::Rounded` (`╭─╮╰─╯`) panes, crisp Adwaita Sky Blue accents, subtle
+//! per-modality colors, and full mouse click / wheel / drag hit-testing via [`HitMap`].
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,31 +10,43 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
 use crate::desktop::{
     AppTab, format_bytes, format_eta, format_eta_long, format_relative_age, key_source_label,
-    kind_filter_label, mode_label, score_label,
+    score_label,
 };
 use crate::tui::input::TextInput;
 use crate::tui::preview::supports_visual_preview;
 use crate::tui::state::{ClickTarget, HitMap, Modal, PathPickerKind, SettingsField, TuiState};
 use crate::types::{FileKind, SearchMode};
 
-const CANVAS: Color = Color::Rgb(0x11, 0x12, 0x14);
-const SURFACE: Color = Color::Rgb(0x17, 0x19, 0x1D);
-const ELEVATED: Color = Color::Rgb(0x1E, 0x22, 0x2A);
-const SELECTED_BG: Color = Color::Rgb(0x23, 0x27, 0x30);
-const BORDER: Color = Color::Rgb(0x26, 0x29, 0x30);
-const BORDER_STRONG: Color = Color::Rgb(0x3A, 0x40, 0x4D);
-const TEXT: Color = Color::Rgb(0xEC, 0xEE, 0xF2);
-const TEXT_2: Color = Color::Rgb(0x9E, 0xA5, 0xB2);
-const MUTED: Color = Color::Rgb(0x65, 0x6C, 0x78);
-const ACCENT: Color = Color::Rgb(0xE2, 0xA8, 0x57);
-const ACCENT_DIM: Color = Color::Rgb(0x2B, 0x22, 0x16);
-const STATUS_OK: Color = Color::Rgb(0x4E, 0xA8, 0x6A);
-const STATUS_WARN: Color = Color::Rgb(0xD9, 0x9B, 0x43);
-const STATUS_ERR: Color = Color::Rgb(0xD1, 0x5B, 0x5B);
+// Native-harmonized Adwaita Blue / modern terminal palette (transparent `Color::Reset` canvas!)
+const BG_TRANSPARENT: Color = Color::Reset;
+const BG_SELECTED: Color = Color::Rgb(0x22, 0x32, 0x48);
+const BG_FIELD: Color = Color::Rgb(0x22, 0x25, 0x2C);
+const BG_MODAL: Color = Color::Rgb(0x1E, 0x20, 0x26);
+const BORDER: Color = Color::Rgb(0x42, 0x48, 0x54);
+const ACCENT: Color = Color::Rgb(0x62, 0xA0, 0xEA);
+const ACCENT_SOFT: Color = Color::Rgb(0x99, 0xC1, 0xF1);
+const TEXT: Color = Color::Reset;
+const TEXT_2: Color = Color::Rgb(0xAB, 0xB2, 0xBF);
+const MUTED: Color = Color::Rgb(0x6B, 0x73, 0x82);
+const STATUS_OK: Color = Color::Rgb(0x57, 0xE3, 0x89);
+const STATUS_WARN: Color = Color::Rgb(0xF5, 0xC2, 0x11);
+const STATUS_ERR: Color = Color::Rgb(0xF6, 0x61, 0x51);
+
+fn kind_color(kind: FileKind) -> Color {
+    match kind {
+        FileKind::Code => Color::Rgb(0x78, 0xAE, 0xED),
+        FileKind::Doc => Color::Rgb(0x99, 0xC1, 0xF1),
+        FileKind::Pdf => Color::Rgb(0xF6, 0x61, 0x51),
+        FileKind::Image => Color::Rgb(0xDC, 0x8A, 0xDD),
+        FileKind::Audio => Color::Rgb(0x57, 0xE3, 0x89),
+        FileKind::Video => Color::Rgb(0xFF, 0xA3, 0x48),
+        FileKind::Text => Color::Rgb(0x9A, 0x99, 0xA6),
+    }
+}
 
 /// Context passed into each frame draw.
 pub struct RenderCtx<'a> {
@@ -46,12 +59,11 @@ pub struct RenderCtx<'a> {
 pub fn draw(frame: &mut Frame, state: &mut TuiState, hitmap: &mut HitMap, ctx: &RenderCtx<'_>) {
     hitmap.clear();
     let area = frame.area();
-    frame.render_widget(Block::default().style(Style::default().bg(CANVAS)), area);
 
     let rows = Layout::vertical([
-        Constraint::Length(2), // top nav bar + hairline
+        Constraint::Length(1), // clean single-line header bar
         Constraint::Min(6),    // active tab body
-        Constraint::Length(2), // hairline + status/hint bar
+        Constraint::Length(1), // quiet single-line footer bar
     ])
     .split(area);
 
@@ -77,8 +89,19 @@ pub fn draw(frame: &mut Frame, state: &mut TuiState, hitmap: &mut HitMap, ctx: &
     }
 }
 
-fn hairline(width: u16) -> Paragraph<'static> {
-    Paragraph::new("─".repeat(width as usize)).style(Style::default().fg(BORDER).bg(CANVAS))
+fn rounded_block(title: impl Into<String>, focused: bool) -> Block<'static> {
+    let border_col = if focused { ACCENT } else { BORDER };
+    let title_col = if focused { ACCENT_SOFT } else { MUTED };
+    Block::default()
+        .title(Span::styled(
+            format!(" {} ", title.into()),
+            Style::default()
+                .fg(title_col)
+                .add_modifier(if focused { Modifier::BOLD } else { Modifier::empty() }),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_col))
 }
 
 fn daemon_dot_color(running: bool, state: &str) -> Color {
@@ -94,7 +117,8 @@ fn daemon_dot_color(running: bool, state: &str) -> Color {
     }
 }
 
-fn render_button(
+/// Renders a crisp, clean typographic button (NO clunky solid grey DOS blocks!).
+fn render_action(
     frame: &mut Frame,
     rect: Rect,
     label: &str,
@@ -108,85 +132,68 @@ fn render_button(
     let style = if primary {
         Style::default()
             .fg(ACCENT)
-            .bg(ACCENT_DIM)
+            .bg(BG_SELECTED)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(TEXT_2).bg(ELEVATED)
+        Style::default().fg(TEXT_2).bg(BG_TRANSPARENT)
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(label.to_string(), style)))
-            .alignment(Alignment::Center)
-            .style(style),
+            .alignment(Alignment::Center),
         rect,
     );
     hitmap.push(rect, target);
 }
 
 fn draw_top_bar(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut HitMap) {
-    let bar = Rect { height: 1, ..area };
-    let rule = Rect {
-        y: area.y + 1,
-        height: 1,
-        ..area
-    };
-    frame.render_widget(Block::default().style(Style::default().bg(SURFACE)), bar);
-    frame.render_widget(hairline(area.width), rule);
-
-    // Brand + clickable tabs on the left
-    let mut x = bar.x + 1;
-    let show_brand_text = bar.width >= 76;
-    let brand_w = if show_brand_text { 10u16 } else { 2u16 };
-    if x + brand_w <= bar.right() {
-        let spans = if show_brand_text {
+    let mut x = area.x + 1;
+    let show_brand = area.width >= 74;
+    let brand_w = if show_brand { 10u16 } else { 2u16 };
+    if x + brand_w <= area.right() {
+        let spans = if show_brand {
             vec![
-                Span::styled("◆ ", Style::default().fg(ACCENT).bg(SURFACE)),
+                Span::styled("◆ ", Style::default().fg(ACCENT)),
                 Span::styled(
                     "gemseek",
-                    Style::default()
-                        .fg(TEXT)
-                        .bg(SURFACE)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
                 ),
             ]
         } else {
-            vec![Span::styled("◆ ", Style::default().fg(ACCENT).bg(SURFACE))]
+            vec![Span::styled("◆ ", Style::default().fg(ACCENT))]
         };
-        frame.render_widget(
-            Paragraph::new(Line::from(spans)).style(Style::default().bg(SURFACE)),
-            Rect::new(x, bar.y, brand_w, 1),
-        );
-        x += brand_w + 1;
+        frame.render_widget(Paragraph::new(Line::from(spans)), Rect::new(x, area.y, brand_w, 1));
+        x += brand_w + 2;
     }
 
-    // Reserve right controls: [?] [×]
-    let quit_rect = Rect::new(bar.right().saturating_sub(4), bar.y, 3, 1);
-    let help_rect = Rect::new(quit_rect.x.saturating_sub(4), bar.y, 3, 1);
-    render_button(frame, help_rect, " ? ", false, hitmap, ClickTarget::ToggleHelp);
-    render_button(frame, quit_rect, " × ", false, hitmap, ClickTarget::Quit);
+    // Quiet right actions: `?` and `×`
+    let quit_rect = Rect::new(area.right().saturating_sub(3), area.y, 2, 1);
+    let help_rect = Rect::new(quit_rect.x.saturating_sub(3), area.y, 2, 1);
+    render_action(frame, help_rect, "?", false, hitmap, ClickTarget::ToggleHelp);
+    render_action(frame, quit_rect, "×", false, hitmap, ClickTarget::Quit);
 
+    // Clean typographic tabs (underlined + bold sky blue when active, quiet muted otherwise)
     for (idx, tab) in AppTab::ALL.into_iter().enumerate() {
         let active = state.tab == tab;
-        let label = format!(" {} {} ", idx + 1, tab.label());
+        let label = format!("{} {}", idx + 1, tab.label());
         let w = label.chars().count() as u16;
         if x + w + 2 > help_rect.x {
             break;
         }
-        let rect = Rect::new(x, bar.y, w, 1);
+        let rect = Rect::new(x, area.y, w, 1);
         let style = if active {
             Style::default()
                 .fg(ACCENT)
-                .bg(ACCENT_DIM)
-                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
         } else {
-            Style::default().fg(TEXT_2).bg(SURFACE)
+            Style::default().fg(MUTED)
         };
         frame.render_widget(Paragraph::new(label).style(style), rect);
         hitmap.push(rect, ClickTarget::Tab(tab));
-        x += w + 1;
+        x += w + 2;
     }
 
-    // Right status adapts cleanly to available width (zero mid-word truncation)
-    let status_right = help_rect.x.saturating_sub(1);
+    // Right-aligned live daemon indicator (adapts smoothly to width)
+    let status_right = help_rect.x.saturating_sub(2);
     let avail = status_right.saturating_sub(x);
     if avail >= 3 {
         let (dot_col, full, medium) = match &state.snapshot {
@@ -213,19 +220,13 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut Hi
         } else {
             String::new()
         };
-        let status_rect = Rect::new(x, bar.y, avail, 1);
-        let mut spans = vec![Span::styled("●", Style::default().fg(dot_col).bg(SURFACE))];
+        let mut spans = vec![Span::styled("●", Style::default().fg(dot_col))];
         if !text.is_empty() {
-            spans.push(Span::styled(
-                format!(" {text}"),
-                Style::default().fg(MUTED).bg(SURFACE),
-            ));
+            spans.push(Span::styled(format!(" {text}"), Style::default().fg(MUTED)));
         }
         frame.render_widget(
-            Paragraph::new(Line::from(spans))
-                .alignment(Alignment::Right)
-                .style(Style::default().bg(SURFACE)),
-            status_rect,
+            Paragraph::new(Line::from(spans)).alignment(Alignment::Right),
+            Rect::new(x, area.y, avail, 1),
         );
     }
 }
@@ -238,9 +239,9 @@ fn draw_search_tab(
     spin: &str,
 ) -> Option<(u16, u16)> {
     let sections = Layout::vertical([
-        Constraint::Length(3), // search prompt bar
-        Constraint::Length(2), // filter ribbon + hairline
-        Constraint::Min(4),    // results + live preview
+        Constraint::Length(3), // rounded search box
+        Constraint::Length(1), // airy borderless filter strip
+        Constraint::Min(4),    // rounded Results + Preview panes
     ])
     .split(area);
 
@@ -255,10 +256,10 @@ fn draw_search_tab(
         draw_preview_pane(frame, body, state, hitmap);
     } else if !narrow {
         let left_w = ((body.width as u32 * state.split_percent as u32) / 100)
-            .clamp(24, body.width.saturating_sub(32) as u32) as u16;
+            .clamp(26, body.width.saturating_sub(34) as u32) as u16;
         let left_rect = Rect::new(body.x, body.y, left_w, body.height);
-        let div_rect = Rect::new(body.x + left_w, body.y, 1, body.height);
-        let right_x = body.x + left_w + 1;
+        let gap_x = body.x + left_w;
+        let right_x = gap_x + 1;
         let right_rect = Rect::new(
             right_x,
             body.y,
@@ -266,29 +267,19 @@ fn draw_search_tab(
             body.height,
         );
 
-        draw_results_list(frame, left_rect, state, hitmap);
+        draw_results_pane(frame, left_rect, state, hitmap);
+        draw_preview_pane(frame, right_rect, state, hitmap);
 
-        // Draggable vertical divider (3-column forgiving hit target centered on `div_rect`)
-        let div_style = if state.dragging_split {
-            Style::default().fg(ACCENT).bg(CANVAS)
-        } else {
-            Style::default().fg(BORDER).bg(CANVAS)
-        };
-        let div_lines: Vec<Line> = (0..div_rect.height)
-            .map(|_| Line::from(Span::styled("│", div_style)))
-            .collect();
-        frame.render_widget(Paragraph::new(div_lines), div_rect);
+        // 3-column forgiving drag target across the gap between Results & Preview panes
         let drag_hit = Rect::new(
-            div_rect.x.saturating_sub(1),
-            div_rect.y,
-            3.min(body.right().saturating_sub(div_rect.x.saturating_sub(1))),
-            div_rect.height,
+            gap_x.saturating_sub(1),
+            body.y,
+            3.min(body.right().saturating_sub(gap_x.saturating_sub(1))),
+            body.height,
         );
         hitmap.push(drag_hit, ClickTarget::SplitDivider);
-
-        draw_preview_pane(frame, right_rect, state, hitmap);
     } else {
-        draw_results_list(frame, body, state, hitmap);
+        draw_results_pane(frame, body, state, hitmap);
     }
 
     cursor_pos
@@ -302,10 +293,12 @@ fn draw_search_bar(
     spin: &str,
     narrow: bool,
 ) -> Option<(u16, u16)> {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(if state.busy { ACCENT } else { BORDER_STRONG }))
-        .style(Style::default().bg(SURFACE));
+    let title = if state.busy {
+        format!("{spin} Searching")
+    } else {
+        "Search".to_string()
+    };
+    let block = rounded_block(title, true);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width < 10 || inner.height == 0 {
@@ -314,30 +307,29 @@ fn draw_search_bar(
 
     let mut right_edge = inner.right();
     let search_label = if state.busy {
-        format!(" {spin} Search ")
+        format!(" {spin} … ")
     } else if state.mode == SearchMode::Keyword && state.media.is_none() {
-        " Filter ↵ ".to_string()
+        " ↵ Filter ".to_string()
     } else {
-        " Search ↵ ".to_string()
+        " ↵ Search ".to_string()
     };
     let search_w = search_label.chars().count() as u16;
     if right_edge > inner.x + search_w + 6 {
         let btn = Rect::new(right_edge - search_w, inner.y, search_w, 1);
-        render_button(frame, btn, &search_label, true, hitmap, ClickTarget::SemanticSearch);
+        render_action(frame, btn, &search_label, true, hitmap, ClickTarget::SemanticSearch);
         right_edge = btn.x.saturating_sub(1);
     }
 
-    // On narrow single-pane terminals, offer a 1-click Preview/Results toggle right in the bar
     if narrow && !state.hits.is_empty() {
         let lbl = if state.preview_expanded {
-            " Results "
+            "Results"
         } else {
-            " Preview "
+            "Preview"
         };
         let pw = lbl.chars().count() as u16;
         if right_edge > inner.x + pw + 8 {
             let r = Rect::new(right_edge - pw, inner.y, pw, 1);
-            render_button(
+            render_action(
                 frame,
                 r,
                 lbl,
@@ -350,8 +342,8 @@ fn draw_search_bar(
     }
 
     if !state.query.is_empty() && right_edge > inner.x + 8 {
-        let clr = Rect::new(right_edge - 3, inner.y, 3, 1);
-        render_button(frame, clr, " × ", false, hitmap, ClickTarget::ClearSearch);
+        let clr = Rect::new(right_edge - 2, inner.y, 2, 1);
+        render_action(frame, clr, "×", false, hitmap, ClickTarget::ClearSearch);
         right_edge = clr.x.saturating_sub(1);
     }
 
@@ -360,15 +352,14 @@ fn draw_search_bar(
         let chip_w = chip.chars().count() as u16;
         if right_edge > inner.x + chip_w + 10 {
             let chip_rect = Rect::new(right_edge - chip_w, inner.y, chip_w, 1);
-            render_button(frame, chip_rect, &chip, true, hitmap, ClickTarget::ClearMedia);
+            render_action(frame, chip_rect, &chip, true, hitmap, ClickTarget::ClearMedia);
             right_edge = chip_rect.x.saturating_sub(1);
         }
     }
 
-    let prefix_rect = Rect::new(inner.x, inner.y, 3, 1);
     frame.render_widget(
-        Paragraph::new(Span::styled(" ❯ ", Style::default().fg(ACCENT).bg(SURFACE))),
-        prefix_rect,
+        Paragraph::new(Span::styled(" ❯ ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
+        Rect::new(inner.x, inner.y, 3, 1),
     );
 
     let input_x = inner.x + 3;
@@ -381,24 +372,21 @@ fn draw_search_bar(
 
     if state.query.is_empty() {
         let ph = if input_w >= 54 {
-            "Search files, code, lyrics, quotes, concepts… (Enter for Gemini)"
+            "Type to filter offline · Enter for Gemini semantic search…"
         } else {
-            "Search files, lyrics, concepts…"
+            "Search files, code, lyrics…"
         };
         frame.render_widget(
             Paragraph::new(Span::styled(
                 truncate_chars(ph, input_w as usize),
-                Style::default().fg(MUTED).bg(SURFACE),
+                Style::default().fg(MUTED),
             )),
             input_rect,
         );
         Some((input_rect.x, input_rect.y))
     } else {
         let (vis, cur_x, _) = state.query.visible_window(input_w as usize);
-        frame.render_widget(
-            Paragraph::new(Span::styled(vis, Style::default().fg(TEXT).bg(SURFACE))),
-            input_rect,
-        );
+        frame.render_widget(Paragraph::new(Span::styled(vis, Style::default().fg(TEXT))), input_rect);
         Some((
             (input_rect.x + cur_x as u16).min(input_rect.right().saturating_sub(1)),
             input_rect.y,
@@ -408,128 +396,145 @@ fn draw_search_bar(
 
 fn compact_kind_label(kind: Option<FileKind>, compact: bool) -> &'static str {
     if !compact {
-        return kind_filter_label(kind);
+        return match kind {
+            None => "All",
+            Some(FileKind::Text) => "Text",
+            Some(FileKind::Code) => "Code",
+            Some(FileKind::Doc) => "Docs",
+            Some(FileKind::Pdf) => "PDF",
+            Some(FileKind::Image) => "Images",
+            Some(FileKind::Audio) => "Audio",
+            Some(FileKind::Video) => "Video",
+        };
     }
     match kind {
-        None => "ALL",
-        Some(FileKind::Text) => "TXT",
-        Some(FileKind::Code) => "CODE",
-        Some(FileKind::Doc) => "DOC",
+        None => "All",
+        Some(FileKind::Text) => "Txt",
+        Some(FileKind::Code) => "Code",
+        Some(FileKind::Doc) => "Doc",
         Some(FileKind::Pdf) => "PDF",
-        Some(FileKind::Image) => "IMG",
-        Some(FileKind::Audio) => "AUD",
-        Some(FileKind::Video) => "VID",
+        Some(FileKind::Image) => "Img",
+        Some(FileKind::Audio) => "Aud",
+        Some(FileKind::Video) => "Vid",
     }
 }
 
 fn draw_filter_ribbon(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut HitMap) {
-    let row = Rect { height: 1, ..area };
-    let rule = Rect {
-        y: area.y + 1,
-        height: 1,
-        ..area
-    };
-    frame.render_widget(Block::default().style(Style::default().bg(CANVAS)), row);
-    frame.render_widget(hairline(area.width), rule);
+    let compact = area.width < 100;
+    let mut right_edge = area.right().saturating_sub(1);
 
-    let compact = row.width < 108;
-    let mut right_edge = row.right().saturating_sub(1);
-
-    let media_label = if compact { "+Media" } else { " + Media " };
+    let media_label = if compact { "+Media" } else { "+ Media" };
     let media_w = media_label.chars().count() as u16;
-    if right_edge > row.x + media_w + 10 {
-        let r = Rect::new(right_edge - media_w, row.y, media_w, 1);
-        render_button(frame, r, media_label, state.media.is_some(), hitmap, ClickTarget::AttachMedia);
-        right_edge = r.x.saturating_sub(1);
+    if right_edge > area.x + media_w + 10 {
+        let r = Rect::new(right_edge - media_w, area.y, media_w, 1);
+        let style = if state.media.is_some() {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(TEXT_2)
+        };
+        frame.render_widget(Paragraph::new(media_label).style(style), r);
+        hitmap.push(r, ClickTarget::AttachMedia);
+        right_edge = r.x.saturating_sub(2);
     }
 
-    let score_label_s = if state.broad_scores {
-        if compact { "ALL*" } else { " ALL SCORES " }
-    } else if compact {
-        "SMART"
+    let score_s = if state.broad_scores {
+        if compact { "All*" } else { "All Scores" }
     } else {
-        " SMART "
+        "Smart"
     };
-    let score_w = score_label_s.chars().count() as u16;
-    if right_edge > row.x + score_w + 10 {
-        let r = Rect::new(right_edge - score_w, row.y, score_w, 1);
-        render_button(
-            frame,
-            r,
-            score_label_s,
-            state.broad_scores,
-            hitmap,
-            ClickTarget::BroadScorePill,
-        );
-        right_edge = r.x.saturating_sub(1);
+    let score_w = score_s.chars().count() as u16;
+    if right_edge > area.x + score_w + 10 {
+        let r = Rect::new(right_edge - score_w, area.y, score_w, 1);
+        let style = if state.broad_scores {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(MUTED)
+        };
+        frame.render_widget(Paragraph::new(score_s).style(style), r);
+        hitmap.push(r, ClickTarget::BroadScorePill);
+        right_edge = r.x.saturating_sub(2);
     }
 
-    let grp_label = if state.chunks_mode {
-        if compact { "CHNK" } else { " CHUNKS " }
-    } else if compact {
-        "FILE"
-    } else {
-        " FILES "
-    };
-    let grp_w = grp_label.chars().count() as u16;
-    if right_edge > row.x + grp_w + 10 {
-        let r = Rect::new(right_edge - grp_w, row.y, grp_w, 1);
-        render_button(frame, r, grp_label, state.chunks_mode, hitmap, ClickTarget::ChunksPill);
-        right_edge = r.x.saturating_sub(1);
+    let grp_s = if state.chunks_mode { "Chunks" } else { "Files" };
+    let grp_w = grp_s.chars().count() as u16;
+    if right_edge > area.x + grp_w + 10 {
+        let r = Rect::new(right_edge - grp_w, area.y, grp_w, 1);
+        let style = if state.chunks_mode {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(MUTED)
+        };
+        frame.render_widget(Paragraph::new(grp_s).style(style), r);
+        hitmap.push(r, ClickTarget::ChunksPill);
+        right_edge = r.x.saturating_sub(2);
     }
 
     let mode_s = if compact {
         match state.mode {
-            SearchMode::Hybrid => "HYB",
-            SearchMode::Vector => "VEC",
+            SearchMode::Hybrid => "Hyb",
+            SearchMode::Vector => "Vec",
             SearchMode::Keyword => "KW",
         }
-        .to_string()
     } else {
-        format!(" {} ", mode_label(state.mode))
+        match state.mode {
+            SearchMode::Hybrid => "Hybrid",
+            SearchMode::Vector => "Vector",
+            SearchMode::Keyword => "Keyword",
+        }
     };
     let mode_w = mode_s.chars().count() as u16;
-    if right_edge > row.x + mode_w + 10 {
-        let r = Rect::new(right_edge - mode_w, row.y, mode_w, 1);
-        render_button(frame, r, &mode_s, true, hitmap, ClickTarget::ModePill);
+    if right_edge > area.x + mode_w + 10 {
+        let r = Rect::new(right_edge - mode_w, area.y, mode_w, 1);
+        frame.render_widget(
+            Paragraph::new(mode_s).style(Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD)),
+            r,
+        );
+        hitmap.push(r, ClickTarget::ModePill);
         right_edge = r.x.saturating_sub(2);
     }
 
-    // Left-aligned modality pills (all 8 fit cleanly even at 80 cols)
-    let mut x = row.x + 1;
+    // Left: clean borderless text tabs (active = bold underlined sky blue!)
+    let mut x = area.x + 1;
     let mut kinds: Vec<Option<FileKind>> = vec![None];
     kinds.extend(FileKind::ALL.into_iter().map(Some));
 
     for k in kinds {
-        let raw = compact_kind_label(k, compact);
-        let label = if compact {
-            raw.to_string()
-        } else {
-            format!(" {raw} ")
-        };
+        let label = compact_kind_label(k, compact);
         let w = label.chars().count() as u16;
         if x + w > right_edge {
             break;
         }
-        let r = Rect::new(x, row.y, w, 1);
+        let r = Rect::new(x, area.y, w, 1);
         let active = state.kind == k;
         let style = if active {
             Style::default()
                 .fg(ACCENT)
-                .bg(ACCENT_DIM)
-                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
         } else {
-            Style::default().fg(MUTED).bg(CANVAS)
+            Style::default().fg(MUTED)
         };
         frame.render_widget(Paragraph::new(label).style(style), r);
         hitmap.push(r, ClickTarget::KindPill(k));
-        x += w + 1;
+        x += w + if compact { 1 } else { 2 };
     }
 }
 
-fn draw_results_list(frame: &mut Frame, area: Rect, state: &mut TuiState, hitmap: &mut HitMap) {
+fn draw_results_pane(frame: &mut Frame, area: Rect, state: &mut TuiState, hitmap: &mut HitMap) {
     hitmap.results_area = area;
-    if area.height == 0 || area.width < 8 {
+    let title = if state.hits.is_empty() {
+        "Results".to_string()
+    } else {
+        let tag = if state.is_semantic_current() {
+            "semantic"
+        } else {
+            "offline"
+        };
+        format!("Results ({} · {tag})", state.hits.len())
+    };
+    let block = rounded_block(title, !state.dragging_split);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width < 8 {
         return;
     }
 
@@ -537,16 +542,11 @@ fn draw_results_list(frame: &mut Frame, area: Rect, state: &mut TuiState, hitmap
         let msg = if state.query.is_empty() && state.media.is_none() {
             vec![
                 Line::from(Span::styled(
-                    "Type to filter offline instantly (0 API calls).",
+                    "Type to filter locally with zero API calls.",
                     Style::default().fg(TEXT_2),
                 )),
                 Line::from(Span::styled(
-                    "Press Enter or click Search for Gemini multimodal search.",
-                    Style::default().fg(MUTED),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Click tabs above, drag the divider, or scroll with mouse wheel.",
+                    "Press Enter for Gemini multimodal semantic search.",
                     Style::default().fg(MUTED),
                 )),
             ]
@@ -557,29 +557,28 @@ fn draw_results_list(frame: &mut Frame, area: Rect, state: &mut TuiState, hitmap
             ))]
         } else {
             vec![
-                Line::from(Span::styled("No offline keyword matches.", Style::default().fg(TEXT_2))),
+                Line::from(Span::styled("No instant keyword matches.", Style::default().fg(TEXT_2))),
                 Line::from(Span::styled(
-                    "Press Enter or click [Search ↵] for Gemini semantic search.",
+                    "Press Enter for Gemini semantic search.",
                     Style::default().fg(MUTED),
                 )),
             ]
         };
         frame.render_widget(
             Paragraph::new(msg).wrap(Wrap { trim: false }),
-            area.inner(Margin::new(2, 1)),
+            inner.inner(Margin::new(1, 1)),
         );
         return;
     }
 
-    let visible = (area.height as usize / 2).max(1);
+    let visible = (inner.height as usize / 2).max(1);
     if state.selected < state.results_scroll {
         state.results_scroll = state.selected;
     } else if state.selected >= state.results_scroll + visible {
         state.results_scroll = state.selected + 1 - visible;
     }
     let start = state.results_scroll.min(state.hits.len().saturating_sub(1));
-
-    let max_name_w = area.width.saturating_sub(10) as usize;
+    let max_name_w = inner.width.saturating_sub(6) as usize;
 
     for (vis_idx, (i, hit)) in state
         .hits
@@ -589,44 +588,44 @@ fn draw_results_list(frame: &mut Frame, area: Rect, state: &mut TuiState, hitmap
         .take(visible)
         .enumerate()
     {
-        let row_y = area.y + (vis_idx as u16) * 2;
-        if row_y + 1 >= area.bottom() {
+        let row_y = inner.y + (vis_idx as u16) * 2;
+        if row_y + 1 >= inner.bottom() {
             break;
         }
-        let row_rect = Rect::new(area.x, row_y, area.width, 2);
+        let row_rect = Rect::new(inner.x, row_y, inner.width, 2);
         let selected = i == state.selected;
-        let bg = if selected { SELECTED_BG } else { CANVAS };
-        let marker = if selected { "▎" } else { " " };
+        let bg = if selected { BG_SELECTED } else { BG_TRANSPARENT };
+        let kcol = kind_color(hit.kind);
+        let (basename, parent_dir) = split_rel(&hit.rel_path);
+
         let name_style = if selected {
             Style::default().fg(TEXT).bg(bg).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(TEXT).bg(bg)
         };
-        let badge_style = if selected {
-            Style::default().fg(ACCENT).bg(bg)
-        } else {
-            Style::default().fg(MUTED).bg(bg)
-        };
-
         let line1 = Line::from(vec![
-            Span::styled(marker, Style::default().fg(ACCENT).bg(bg)),
-            Span::styled(format!(" {:<5} ", hit.kind.as_str().to_uppercase()), badge_style),
-            Span::styled(truncate_middle(&hit.rel_path, max_name_w), name_style),
+            Span::styled(if selected { "▎" } else { " " }, Style::default().fg(ACCENT).bg(bg)),
+            Span::styled(" ● ", Style::default().fg(kcol).bg(bg)),
+            Span::styled(truncate_middle(&basename, max_name_w), name_style),
         ])
         .style(Style::default().bg(bg));
 
-        let mut meta = format!("{}  ·  {}", hit.locator, score_label(hit));
-        if hit.matching_chunks > 1 {
-            meta.push_str(&format!("  ·  {} chunks", hit.matching_chunks));
+        let mut meta_parts = Vec::new();
+        if !parent_dir.is_empty() {
+            meta_parts.push(parent_dir);
         }
-        let spark = hit
-            .vector_score
-            .map(|v| format!("{}  ", mini_bar(v.clamp(0.0, 1.0), 5)))
-            .unwrap_or_default();
+        meta_parts.push(hit.locator.clone());
+        meta_parts.push(score_label(hit));
+        if hit.matching_chunks > 1 {
+            meta_parts.push(format!("{} chunks", hit.matching_chunks));
+        }
+        let meta = meta_parts.join(" · ");
         let line2 = Line::from(vec![
-            Span::styled("        ", Style::default().bg(bg)),
-            Span::styled(spark, Style::default().fg(ACCENT).bg(bg)),
-            Span::styled(truncate_chars(&meta, max_name_w), Style::default().fg(MUTED).bg(bg)),
+            Span::styled("    ", Style::default().bg(bg)),
+            Span::styled(
+                truncate_chars(&meta, max_name_w),
+                Style::default().fg(if selected { TEXT_2 } else { MUTED }).bg(bg),
+            ),
         ])
         .style(Style::default().bg(bg));
 
@@ -637,32 +636,47 @@ fn draw_results_list(frame: &mut Frame, area: Rect, state: &mut TuiState, hitmap
 
 fn draw_preview_pane(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut HitMap) {
     hitmap.preview_area = area;
-    if area.width < 12 || area.height < 5 {
+    let title = match state.selected_hit() {
+        Some(h) => {
+            let (name, _) = split_rel(&h.rel_path);
+            let scroll = if state.text_preview.total_lines > 1 {
+                format!(
+                    " ({}/{})",
+                    (state.preview_scroll as usize + 1).min(state.text_preview.total_lines),
+                    state.text_preview.total_lines
+                )
+            } else {
+                String::new()
+            };
+            format!("{}{scroll}", truncate_middle(&name, area.width.saturating_sub(14) as usize))
+        }
+        None => "Preview".to_string(),
+    };
+    let block = rounded_block(title, state.preview_expanded);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 10 || inner.height < 4 {
         return;
     }
-    let inner = area.inner(Margin::new(2, 0));
-    if inner.width < 8 || inner.height < 4 {
+    let padded = inner.inner(Margin::new(1, 0));
+    if padded.width < 8 || padded.height < 4 {
         return;
     }
 
     let Some(hit) = state.selected_hit() else {
         let mut lines = vec![
             Line::from(Span::styled(
-                "Live Preview",
-                Style::default().fg(TEXT_2).add_modifier(Modifier::BOLD),
+                "Select a result to inspect its content live.",
+                Style::default().fg(TEXT_2),
             )),
             Line::from(""),
-            Line::from(Span::styled(
-                "Select any search result to inspect syntax-colored code, highlighted excerpts, or true-color terminal image, PDF page, and video frame previews.",
-                Style::default().fg(MUTED),
-            )),
         ];
         if let Some(snap) = &state.snapshot {
             let total_files: usize = snap.status.files_by_kind.values().sum();
             let total_chunks: usize = snap.status.chunks_by_kind.values().sum();
-            lines.push(Line::from(""));
             lines.push(Line::from(vec![
-                Span::styled("INDEX   ", Style::default().fg(MUTED)),
+                Span::styled("Corpus  ", Style::default().fg(MUTED)),
                 Span::styled(
                     format!(
                         "{} · {} · {}",
@@ -673,121 +687,100 @@ fn draw_preview_pane(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &m
                     Style::default().fg(TEXT_2),
                 ),
             ]));
-            lines.push(Line::from(vec![
-                Span::styled("DAEMON  ", Style::default().fg(MUTED)),
-                Span::styled(
-                    format!(
-                        "{} · {}/{} RPD · {} pending",
-                        if snap.daemon.running {
-                            snap.daemon.state.as_str()
-                        } else {
-                            "stopped"
-                        },
-                        snap.daemon.daily_calls_count,
-                        snap.daemon.rpd_limit,
-                        snap.daemon.pending_cached_chunks
+            if !snap.daemon.watch_roots.is_empty() && !snap.progress.limited_by.is_empty() {
+                let p = &snap.progress;
+                let eta = if p.remaining_chunks == 0 {
+                    "up to date".to_string()
+                } else {
+                    format!("~{} left ({})", format_eta_long(p.eta_secs), p.limited_by)
+                };
+                lines.push(Line::from(vec![
+                    Span::styled("Index   ", Style::default().fg(MUTED)),
+                    Span::styled(
+                        format!("{:.1}% · {}/{} files · {eta}", p.percent, p.indexed_files, p.total_files),
+                        Style::default().fg(ACCENT_SOFT),
                     ),
-                    Style::default().fg(TEXT_2),
-                ),
-            ]));
+                ]));
+            }
         }
         frame.render_widget(
             Paragraph::new(lines).wrap(Wrap { trim: false }),
-            inner.inner(Margin::new(0, 1)),
+            padded.inner(Margin::new(0, 1)),
         );
         return;
     };
 
     let sections = Layout::vertical([
-        Constraint::Length(1), // title + scroll indicator
         Constraint::Length(1), // full path
-        Constraint::Length(1), // kind · locator · score · size
-        Constraint::Length(1), // action buttons
-        Constraint::Length(1), // hairline
+        Constraint::Length(1), // metadata + inline actions
+        Constraint::Length(1), // subtle hairline
         Constraint::Min(2),    // visual + text body
     ])
-    .split(inner);
+    .split(padded);
 
-    let scroll_info = if state.text_preview.total_lines > 0 {
-        format!(
-            " {}/{} ",
-            (state.preview_scroll as usize + 1).min(state.text_preview.total_lines),
-            state.text_preview.total_lines
-        )
-    } else {
-        String::new()
-    };
-    let scroll_w = scroll_info.chars().count() as u16;
-    let title_cols = Layout::horizontal([Constraint::Min(6), Constraint::Length(scroll_w)]).split(sections[0]);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            truncate_middle(&hit.rel_path, title_cols[0].width as usize),
-            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-        ))),
-        title_cols[0],
-    );
-    if scroll_w > 0 {
-        frame.render_widget(
-            Paragraph::new(Span::styled(scroll_info, Style::default().fg(MUTED)))
-                .alignment(Alignment::Right),
-            title_cols[1],
-        );
-    }
-
+    // Row 0: muted full path
     frame.render_widget(
         Paragraph::new(Span::styled(
-            truncate_middle(&hit.path, sections[1].width as usize),
+            truncate_middle(&hit.path, sections[0].width as usize),
             Style::default().fg(MUTED),
         )),
-        sections[1],
+        sections[0],
     );
 
-    let mut meta_spans = vec![
-        Span::styled(
-            format!(" {} ", hit.kind.as_str().to_uppercase()),
-            Style::default()
-                .fg(ACCENT)
-                .bg(ACCENT_DIM)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!("  {}  ·  {}", hit.locator, score_label(hit)), Style::default().fg(TEXT_2)),
-    ];
-    if let Some(sz) = &state.text_preview.file_size {
-        meta_spans.push(Span::styled(format!("  ·  {sz}"), Style::default().fg(MUTED)));
-    }
-    if hit.matching_chunks > 1 {
-        meta_spans.push(Span::styled(
-            format!("  ·  {} chunks", hit.matching_chunks),
-            Style::default().fg(MUTED),
-        ));
-    }
-    frame.render_widget(Paragraph::new(Line::from(meta_spans)), sections[2]);
+    // Row 1: metadata left + crisp clickable inline actions right
+    let actions_w = 30u16.min(sections[1].width / 2);
+    let r1 = Layout::horizontal([Constraint::Min(10), Constraint::Length(actions_w)]).split(sections[1]);
 
-    let mut bx = sections[3].x;
-    let btns: [(&str, bool, ClickTarget); 4] = [
-        (" Open File ", true, ClickTarget::PreviewOpenFile),
-        (" Folder ", false, ClickTarget::PreviewOpenFolder),
-        (" Copy Path ", false, ClickTarget::PreviewCopyPath),
+    let mut meta_s = format!(
+        "{} · {} · {}",
+        hit.kind.as_str().to_uppercase(),
+        hit.locator,
+        score_label(hit)
+    );
+    if let Some(sz) = &state.text_preview.file_size {
+        meta_s.push_str(&format!(" · {sz}"));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("● ", Style::default().fg(kind_color(hit.kind))),
+            Span::styled(
+                truncate_chars(&meta_s, r1[0].width.saturating_sub(2) as usize),
+                Style::default().fg(TEXT_2),
+            ),
+        ])),
+        r1[0],
+    );
+
+    let mut rx = r1[1].right();
+    for (lbl, prim, tgt) in [
         (
-            if state.preview_expanded { " Split " } else { " Expand " },
+            if state.preview_expanded { "Split" } else { "Expand" },
             state.preview_expanded,
             ClickTarget::PreviewToggleExpand,
         ),
-    ];
-    for (lbl, prim, tgt) in btns {
+        ("Copy", false, ClickTarget::PreviewCopyPath),
+        ("Folder", false, ClickTarget::PreviewOpenFolder),
+        ("▸ Open", true, ClickTarget::PreviewOpenFile),
+    ] {
         let w = lbl.chars().count() as u16;
-        if bx + w <= sections[3].right() {
-            render_button(frame, Rect::new(bx, sections[3].y, w, 1), lbl, prim, hitmap, tgt);
-            bx += w + 1;
+        if rx >= r1[1].x + w {
+            rx -= w;
+            render_action(frame, Rect::new(rx, r1[1].y, w, 1), lbl, prim, hitmap, tgt);
+            rx = rx.saturating_sub(2);
         }
     }
 
-    frame.render_widget(hairline(sections[4].width), sections[4]);
+    // Row 2: thin subtle separator
+    frame.render_widget(
+        Paragraph::new("─".repeat(sections[2].width as usize)).style(Style::default().fg(BORDER)),
+        sections[2],
+    );
 
-    let body = sections[5];
+    // Body: crisp half-block visual ONLY for Images & Video frames; clean full-height text for PDFs/code/text!
+    let body = sections[3];
     if supports_visual_preview(hit) && body.height >= 7 {
         let visual_rows = if hit.kind == FileKind::Image {
-            (body.height.saturating_sub(3)).max(6)
+            (body.height.saturating_sub(2)).max(6)
         } else {
             (body.height / 2).clamp(6, 18)
         };
@@ -801,33 +794,24 @@ fn draw_preview_pane(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &m
         ])
         .split(body);
 
-        let vis_area = body_split[0];
-        let text_area = body_split[1];
-
         if let Some(vp) = state.current_visual_preview(hitmap.preview_visual_size) {
-            let caption = Line::from(vec![
-                Span::styled("PREVIEW  ", Style::default().fg(MUTED)),
-                Span::styled(vp.label.clone(), Style::default().fg(TEXT_2)),
-            ]);
+            let caption = Line::from(Span::styled(vp.label.clone(), Style::default().fg(MUTED)));
             let mut lines = Vec::with_capacity(vp.lines.len() + 1);
             lines.push(caption);
             lines.extend(vp.lines.iter().cloned());
-            frame.render_widget(Paragraph::new(lines), vis_area);
+            frame.render_widget(Paragraph::new(lines), body_split[0]);
         } else if state.visual_loading_key.is_some() {
             frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "Rendering true-color terminal preview…",
-                    Style::default().fg(ACCENT),
-                )),
-                vis_area,
+                Paragraph::new(Span::styled("Rendering image…", Style::default().fg(ACCENT))),
+                body_split[0],
             );
         } else {
             draw_preview_text_body(frame, body, state);
             return;
         }
 
-        if text_area.height >= 2 {
-            draw_preview_text_body(frame, text_area, state);
+        if body_split[1].height >= 2 {
+            draw_preview_text_body(frame, body_split[1], state);
         }
     } else {
         draw_preview_text_body(frame, body, state);
@@ -843,9 +827,9 @@ fn draw_preview_text_body(frame: &mut Frame, area: Rect, state: &TuiState) {
 
 fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut HitMap) {
     hitmap.folders_area = area;
-    let compact_h = area.height <= 20;
-    let inner = area.inner(Margin::new(2, if compact_h { 0 } else { 1 }));
-    if inner.width < 20 || inner.height < 8 {
+    let compact_h = area.height <= 21;
+    let inner = area.inner(Margin::new(1, 0));
+    if inner.width < 24 || inner.height < 8 {
         return;
     }
 
@@ -854,57 +838,36 @@ fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mu
         .as_ref()
         .is_some_and(|s| !s.daemon.watch_roots.is_empty());
 
-    let hdr_h = if compact_h { 1 } else { 2 };
     let prog_h = if has_progress { 2 } else { 0 };
     let rows = Layout::vertical([
-        Constraint::Length(hdr_h),  // header + action buttons
-        Constraint::Length(prog_h), // overall folder indexing progress + ETA
-        Constraint::Min(6),         // watched folders + modalities grid
-        Constraint::Length(1),      // DB footer summary
+        Constraint::Length(1),      // actions bar
+        Constraint::Length(prog_h), // overall progress + ETA
+        Constraint::Min(6),         // rounded Watched Folders + Modalities panes
+        Constraint::Length(1),      // DB summary
     ])
     .split(inner);
 
-    // Split header horizontally so buttons never overlap title
-    let hdr_btns_w = 37u16.min(rows[0].width.saturating_sub(16));
+    // Top row: heading left + clean inline actions right
+    let hdr_btns_w = 34u16.min(rows[0].width.saturating_sub(14));
     let hdr = Layout::horizontal([Constraint::Min(14), Constraint::Length(hdr_btns_w)]).split(rows[0]);
-    if compact_h {
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                "Folders & Index",
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            )),
-            hdr[0],
-        );
-    } else {
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(Span::styled(
-                    "Folders & Index",
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    truncate_chars(
-                        "Managed daemon watch roots, completion ETA, and indexed modalities.",
-                        rows[0].width as usize,
-                    ),
-                    Style::default().fg(MUTED),
-                )),
-            ]),
-            rows[0],
-        );
-    }
-
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "Folders & Index",
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        )),
+        hdr[0],
+    );
     let mut rx = hdr[1].right();
     for (lbl, prim, tgt) in [
-        (" Refresh ", false, ClickTarget::FolderRefresh),
-        (" Rescan Now ", false, ClickTarget::FolderRescan),
+        ("Refresh", false, ClickTarget::FolderRefresh),
+        ("Rescan", false, ClickTarget::FolderRescan),
         (" + Add Folder ", true, ClickTarget::FolderAdd),
     ] {
         let w = lbl.chars().count() as u16;
         if rx >= hdr[1].x + w {
             rx -= w;
-            render_button(frame, Rect::new(rx, hdr[1].y, w, 1), lbl, prim, hitmap, tgt);
-            rx = rx.saturating_sub(1);
+            render_action(frame, Rect::new(rx, hdr[1].y, w, 1), lbl, prim, hitmap, tgt);
+            rx = rx.saturating_sub(2);
         }
     }
 
@@ -916,7 +879,7 @@ fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mu
         return;
     };
 
-    // Overall selected folders progress bar + full-completion ETA
+    // Overall progress + ETA bar
     if has_progress && rows[1].height >= 2 {
         let p = &snap.progress;
         let scanning = p.limited_by.is_empty();
@@ -936,9 +899,8 @@ fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mu
             format!("Est. ~{} ({})", format_eta_long(p.eta_secs), p.limited_by)
         };
         let eta_w = (eta_text.chars().count() as u16 + 1).min(rows[1].width / 2);
-        let top_line = Rect::new(rows[1].x, rows[1].y, rows[1].width, 1);
-        let top_cols =
-            Layout::horizontal([Constraint::Min(12), Constraint::Length(eta_w)]).split(top_line);
+        let top_cols = Layout::horizontal([Constraint::Min(12), Constraint::Length(eta_w)])
+            .split(Rect::new(rows[1].x, rows[1].y, rows[1].width, 1));
         let left_summary = if scanning {
             "Scanning watched folders…".to_string()
         } else {
@@ -965,21 +927,18 @@ fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mu
             .alignment(Alignment::Right),
             top_cols[1],
         );
-
-        let bar_line = Rect::new(rows[1].x, rows[1].y + 1, rows[1].width, 1);
         frame.render_widget(
             Paragraph::new(Span::styled(
                 wide_bar(p.percent / 100.0, rows[1].width as usize),
                 Style::default().fg(bar_col),
             )),
-            bar_line,
+            Rect::new(rows[1].x, rows[1].y + 1, rows[1].width, 1),
         );
     }
 
-    // Side-by-side on wide terminals; smart dynamic height when stacked so all 7 modalities stay visible at 80x24
     let (roots_area, stats_area) = if rows[2].width >= 96 {
         let cols = Layout::horizontal([Constraint::Percentage(54), Constraint::Percentage(46)])
-            .spacing(2)
+            .spacing(1)
             .split(rows[2]);
         (cols[0], cols[1])
     } else {
@@ -990,20 +949,16 @@ fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mu
         (v[0], v[1])
     };
 
-    // Watched Folders card
-    let roots_block = Block::default()
-        .title(Span::styled(" WATCHED FOLDERS ", Style::default().fg(MUTED)))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(BORDER))
-        .style(Style::default().bg(SURFACE));
+    // Watched Folders pane
+    let roots_block = rounded_block("Watched Folders", true);
     let roots_inner = roots_block.inner(roots_area);
     frame.render_widget(roots_block, roots_area);
 
     if snap.daemon.watch_roots.is_empty() {
         frame.render_widget(
             Paragraph::new(Span::styled(
-                "No watched folders yet. Press `a` or click [+ Add Folder] to start indexing.",
-                Style::default().fg(MUTED).bg(SURFACE),
+                "No watched folders yet. Press `a` or click + Add Folder.",
+                Style::default().fg(MUTED),
             ))
             .wrap(Wrap { trim: false }),
             roots_inner.inner(Margin::new(1, 0)),
@@ -1016,9 +971,9 @@ fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mu
                 break;
             }
             let sel = idx == state.selected_watch_root;
-            let bg = if sel { SELECTED_BG } else { SURFACE };
+            let bg = if sel { BG_SELECTED } else { BG_TRANSPARENT };
             let row_rect = Rect::new(roots_inner.x, y, roots_inner.width, 2);
-            let rm_w = 10u16;
+            let rm_w = 8u16;
             let text_w = roots_inner.width.saturating_sub(rm_w + 4);
 
             let l1 = Line::from(vec![
@@ -1041,7 +996,7 @@ fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mu
                 } else {
                     format!("~{} left", format_eta_long(rp.eta_secs))
                 };
-                let bar_len = if roots_inner.width >= 56 { 12 } else { 8 };
+                let bar_len = if roots_inner.width >= 54 { 12 } else { 8 };
                 let info = format!(
                     " {:.1}% · {}/{} files · {r_eta}",
                     rp.percent, rp.indexed_files, rp.total_files
@@ -1062,12 +1017,11 @@ fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mu
                 ])
                 .style(Style::default().bg(bg))
             } else {
-                let sub = format!(
-                    "  pdf={}p · audio={}s · video={}s · prune={}",
-                    root.pdf_pages, root.audio_secs, root.video_secs, root.prune
-                );
                 Line::from(Span::styled(
-                    truncate_chars(&sub, roots_inner.width.saturating_sub(1) as usize),
+                    format!(
+                        "  PDF {}p · Audio {}s · Video {}s",
+                        root.pdf_pages, root.audio_secs, root.video_secs
+                    ),
                     Style::default().fg(MUTED).bg(bg),
                 ))
                 .style(Style::default().bg(bg))
@@ -1077,26 +1031,22 @@ fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mu
             hitmap.push(row_rect, ClickTarget::WatchRootRow(idx));
 
             if roots_inner.width > rm_w + 8 {
-                let rm_rect = Rect::new(roots_inner.right() - rm_w - 1, y, rm_w, 1);
-                render_button(
-                    frame,
+                let rm_rect = Rect::new(roots_inner.right() - 7, y, 6, 1);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        "Remove",
+                        Style::default().fg(if sel { STATUS_ERR } else { MUTED }).bg(bg),
+                    )),
                     rm_rect,
-                    " Remove ",
-                    false,
-                    hitmap,
-                    ClickTarget::WatchRootRemove(idx),
                 );
+                hitmap.push(rm_rect, ClickTarget::WatchRootRemove(idx));
             }
-            y += 2;
+            y += if compact_h { 2 } else { 3 };
         }
     }
 
-    // Indexed Modalities card
-    let stats_block = Block::default()
-        .title(Span::styled(" INDEXED MODALITIES ", Style::default().fg(MUTED)))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(BORDER))
-        .style(Style::default().bg(SURFACE));
+    // Indexed Corpus pane
+    let stats_block = rounded_block("Indexed Corpus", false);
     let stats_inner = stats_block.inner(stats_area);
     frame.render_widget(stats_block, stats_area);
 
@@ -1111,7 +1061,7 @@ fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mu
         .unwrap_or(1)
         .max(1);
 
-    let bar_w = stats_inner.width.saturating_sub(38).clamp(4, 18) as usize;
+    let bar_w = stats_inner.width.saturating_sub(40).clamp(4, 18) as usize;
     let mut lines = Vec::new();
     for kind in FileKind::ALL {
         let f_cnt = snap.status.files_by_kind.get(&kind).copied().unwrap_or(0);
@@ -1121,33 +1071,29 @@ fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mu
         } else {
             (c_cnt as f32 / max_chunks as f32).clamp(0.05, 1.0)
         };
+        let kcol = if f_cnt > 0 { kind_color(kind) } else { MUTED };
         let f_lbl = if f_cnt == 1 { "file " } else { "files" };
         let c_lbl = if c_cnt == 1 { "chunk " } else { "chunks" };
         lines.push(Line::from(vec![
+            Span::styled(" ● ", Style::default().fg(kcol)),
             Span::styled(
-                format!(" {:<5} ", kind.as_str().to_uppercase()),
-                Style::default()
-                    .fg(if f_cnt > 0 { ACCENT } else { MUTED })
-                    .bg(SURFACE),
+                format!("{:<5} ", kind.as_str().to_uppercase()),
+                Style::default().fg(if f_cnt > 0 { TEXT } else { MUTED }),
             ),
             Span::styled(
-                mini_bar(ratio, bar_w),
-                Style::default()
-                    .fg(if f_cnt > 0 { ACCENT } else { BORDER })
-                    .bg(SURFACE),
+                wide_bar(ratio, bar_w),
+                Style::default().fg(if f_cnt > 0 { kcol } else { BORDER }),
             ),
             Span::styled(
-                format!("  {:>5} {f_lbl} · {:>6} {c_lbl}", f_cnt, c_cnt),
-                Style::default()
-                    .fg(if f_cnt > 0 { TEXT_2 } else { MUTED })
-                    .bg(SURFACE),
+                format!("  {:>4} {f_lbl} · {:>6} {c_lbl}", f_cnt, c_cnt),
+                Style::default().fg(if f_cnt > 0 { TEXT_2 } else { MUTED }),
             ),
         ]));
     }
     if stats_inner.height >= 9 {
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
-            Span::styled(" TOTAL ", Style::default().fg(TEXT).bg(SURFACE).add_modifier(Modifier::BOLD)),
+            Span::styled(" Total ", Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
             Span::styled(
                 format!(
                     "{} · {} · {} tokens",
@@ -1155,39 +1101,14 @@ fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mu
                     plural(total_chunks, "chunk", "chunks"),
                     snap.status.total_tokens
                 ),
-                Style::default().fg(TEXT_2).bg(SURFACE),
+                Style::default().fg(TEXT_2),
             ),
         ]));
     }
-    if stats_inner.height >= 13 && !snap.status.roots.is_empty() {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            " INDEXED ROOTS",
-            Style::default().fg(MUTED).bg(SURFACE),
-        )));
-        for r in snap.status.roots.iter().take(6) {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!(
-                        "  {} ",
-                        truncate_middle(&r.path, stats_inner.width.saturating_sub(18) as usize)
-                    ),
-                    Style::default().fg(TEXT_2).bg(SURFACE),
-                ),
-                Span::styled(
-                    format!("({})", plural(r.file_count, "file", "files")),
-                    Style::default().fg(MUTED).bg(SURFACE),
-                ),
-            ]));
-        }
-    }
-    frame.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(SURFACE)),
-        stats_inner.inner(Margin::new(1, 0)),
-    );
+    frame.render_widget(Paragraph::new(lines), stats_inner.inner(Margin::new(1, 0)));
 
     let db_summary = format!(
-        "DB: {} ({}) · {} ({}d) · {} pending",
+        "{} ({}) · {} ({}d) · {} pending",
         snap.status.db_path,
         format_bytes(snap.status.db_size_bytes),
         snap.status.model,
@@ -1204,8 +1125,7 @@ fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mu
 }
 
 fn draw_daemon_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut HitMap) {
-    let margin_y = if area.height <= 20 { 0 } else { 1 };
-    let inner = area.inner(Margin::new(2, margin_y));
+    let inner = area.inner(Margin::new(1, 0));
     if inner.width < 24 || inner.height < 10 {
         return;
     }
@@ -1227,7 +1147,7 @@ fn draw_daemon_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut
     let has_err = d.last_error.as_ref().is_some_and(|e| !e.trim().is_empty());
     let has_folder_prog = !d.watch_roots.is_empty();
 
-    let mut content_lines = 3u16; // RPD line + RPD bar + Session line
+    let mut content_lines = 3u16;
     if has_folder_prog {
         content_lines += 2;
     }
@@ -1244,23 +1164,20 @@ fn draw_daemon_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut
 
     let rows = Layout::vertical([
         Constraint::Length(2),         // header + buttons
-        Constraint::Length(metrics_h), // quota & progress card
-        Constraint::Min(5),            // scrollable logs card
+        Constraint::Length(metrics_h), // progress & quota pane
+        Constraint::Min(5),            // live logs pane
     ])
-    .spacing(if area.height <= 20 { 0 } else { 1 })
     .split(inner);
 
-    // Split top row cleanly so buttons NEVER overwrite PID or status
     let svc_lbl = if inner.width < 92 {
-        if snap.systemd_installed { " Uninst Svc " } else { " Inst Svc " }
+        if snap.systemd_installed { "Uninst Svc" } else { "Inst Svc" }
     } else if snap.systemd_installed {
-        " Uninstall Service "
+        "Uninstall Service"
     } else {
-        " Install Service "
+        "Install Service"
     };
-    let start_lbl = if d.running { " Restart " } else { " Start " };
-    let btns_total_w =
-        (start_lbl.chars().count() + 6 + svc_lbl.chars().count() + 9 + 3) as u16;
+    let start_lbl = if d.running { " ↻ Restart " } else { " ▸ Start " };
+    let btns_total_w = (start_lbl.chars().count() + 4 + svc_lbl.chars().count() + 7 + 6) as u16;
     let hdr_top = Rect::new(rows[0].x, rows[0].y, rows[0].width, 1);
     let hdr_sub = Rect::new(rows[0].x, rows[0].y + 1, rows[0].width, 1);
     let top_cols = Layout::horizontal([
@@ -1275,14 +1192,16 @@ fn draw_daemon_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut
     } else {
         d.state.clone()
     };
-    let title_text = truncate_chars(
-        &format!("Daemon · {run_label}"),
-        top_cols[0].width.saturating_sub(3) as usize,
-    );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("● ", Style::default().fg(dot_col)),
-            Span::styled(title_text, Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                truncate_chars(
+                    &format!("Daemon · {run_label}"),
+                    top_cols[0].width.saturating_sub(2) as usize,
+                ),
+                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            ),
         ])),
         top_cols[0],
     );
@@ -1291,13 +1210,15 @@ fn draw_daemon_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut
         .last_scan_at
         .map(|ts| format!(" · last scan {}", format_relative_age(ts)))
         .unwrap_or_default();
-    let sub_text = format!(
-        "Limits: {} RPM · {} TPM · {} RPD · {}s · conc {}{scan_part}",
-        d.rpm_limit, d.tpm_limit, d.rpd_limit, d.interval_secs, d.concurrency
-    );
     frame.render_widget(
         Paragraph::new(Span::styled(
-            truncate_chars(&sub_text, hdr_sub.width as usize),
+            truncate_chars(
+                &format!(
+                    "{} RPM · {} TPM · {} RPD · {}s · conc {}{scan_part}",
+                    d.rpm_limit, d.tpm_limit, d.rpd_limit, d.interval_secs, d.concurrency
+                ),
+                hdr_sub.width as usize,
+            ),
             Style::default().fg(MUTED),
         )),
         hdr_sub,
@@ -1305,25 +1226,21 @@ fn draw_daemon_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut
 
     let mut rx = top_cols[1].right();
     for (lbl, prim, tgt) in [
-        (" Refresh ", false, ClickTarget::DaemonRefresh),
+        ("Refresh", false, ClickTarget::DaemonRefresh),
         (svc_lbl, false, ClickTarget::DaemonToggleService),
-        (" Stop ", false, ClickTarget::DaemonStop),
+        ("Stop", false, ClickTarget::DaemonStop),
         (start_lbl, true, ClickTarget::DaemonStartRestart),
     ] {
         let w = lbl.chars().count() as u16;
         if rx >= top_cols[1].x + w {
             rx -= w;
-            render_button(frame, Rect::new(rx, top_cols[1].y, w, 1), lbl, prim, hitmap, tgt);
-            rx = rx.saturating_sub(1);
+            render_action(frame, Rect::new(rx, top_cols[1].y, w, 1), lbl, prim, hitmap, tgt);
+            rx = rx.saturating_sub(2);
         }
     }
 
-    // Telemetry & progress card
-    let card = Block::default()
-        .title(Span::styled(" QUOTA & PROGRESS ", Style::default().fg(MUTED)))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(BORDER))
-        .style(Style::default().bg(SURFACE));
+    // Quota & Progress pane
+    let card = rounded_block("Quota & Progress", true);
     let m_inner = card.inner(rows[1]);
     frame.render_widget(card, rows[1]);
 
@@ -1333,7 +1250,7 @@ fn draw_daemon_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut
         0.0
     };
     let max_line_w = m_inner.width.saturating_sub(2) as usize;
-    let bar_w = m_inner.width.saturating_sub(2).clamp(10, 84) as usize;
+    let bar_w = m_inner.width.saturating_sub(2).max(10) as usize;
     let rpd_col = if rpd_ratio >= 0.92 { STATUS_WARN } else { ACCENT };
     let rpd_left = format!(
         " Daily API ({} PT): {}/{} ({:.0}%)",
@@ -1348,15 +1265,15 @@ fn draw_daemon_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut
     );
     let mut m_lines = vec![
         Line::from(vec![
-            Span::styled(rpd_left.clone(), Style::default().fg(TEXT).bg(SURFACE)),
+            Span::styled(rpd_left.clone(), Style::default().fg(TEXT)),
             Span::styled(
                 truncate_chars(&rpd_right, max_line_w.saturating_sub(rpd_left.chars().count())),
-                Style::default().fg(MUTED).bg(SURFACE),
+                Style::default().fg(MUTED),
             ),
         ]),
         Line::from(Span::styled(
             format!(" {}", wide_bar(rpd_ratio, bar_w)),
-            Style::default().fg(rpd_col).bg(SURFACE),
+            Style::default().fg(rpd_col),
         )),
     ];
 
@@ -1392,13 +1309,13 @@ fn draw_daemon_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut
         m_lines.push(Line::from(vec![
             Span::styled(
                 truncate_chars(&left, max_line_w.saturating_sub(eta_s.chars().count())),
-                Style::default().fg(TEXT).bg(SURFACE),
+                Style::default().fg(TEXT),
             ),
-            Span::styled(eta_s, Style::default().fg(col).bg(SURFACE).add_modifier(Modifier::BOLD)),
+            Span::styled(eta_s, Style::default().fg(col).add_modifier(Modifier::BOLD)),
         ]));
         m_lines.push(Line::from(Span::styled(
             format!(" {}", wide_bar(p.percent / 100.0, bar_w)),
-            Style::default().fg(col).bg(SURFACE),
+            Style::default().fg(col),
         )));
     }
 
@@ -1413,31 +1330,29 @@ fn draw_daemon_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut
         let chunks_s = format!(" ({cur}/{tot} chunks)");
         let file_w = max_line_w.saturating_sub(10 + chunks_s.chars().count());
         m_lines.push(Line::from(vec![
-            Span::styled(" Current: ", Style::default().fg(MUTED).bg(SURFACE)),
-            Span::styled(truncate_middle(file, file_w), Style::default().fg(TEXT_2).bg(SURFACE)),
-            Span::styled(chunks_s, Style::default().fg(STATUS_OK).bg(SURFACE)),
+            Span::styled(" Current: ", Style::default().fg(MUTED)),
+            Span::styled(truncate_middle(file, file_w), Style::default().fg(TEXT_2)),
+            Span::styled(chunks_s, Style::default().fg(STATUS_OK)),
         ]));
         m_lines.push(Line::from(Span::styled(
             format!(" {}", wide_bar(ratio, bar_w)),
-            Style::default().fg(STATUS_OK).bg(SURFACE),
+            Style::default().fg(STATUS_OK),
         )));
     }
 
     if let Some(resume_at) = active_pause {
         let eta = format_eta(resume_at - now);
         let reason = d.pause_reason.as_deref().unwrap_or("rate limit");
-        let pause_msg = format!(" Resumes in {eta} — {reason}");
         m_lines.push(Line::from(Span::styled(
-            truncate_chars(&pause_msg, max_line_w),
-            Style::default().fg(STATUS_WARN).bg(SURFACE),
+            truncate_chars(&format!(" Resumes in {eta} — {reason}"), max_line_w),
+            Style::default().fg(STATUS_WARN),
         )));
     }
 
     if let Some(err) = d.last_error.as_deref().filter(|e| !e.trim().is_empty()) {
-        let err_msg = format!(" Last error: {err}");
         m_lines.push(Line::from(Span::styled(
-            truncate_chars(&err_msg, max_line_w),
-            Style::default().fg(STATUS_ERR).bg(SURFACE),
+            truncate_chars(&format!(" Last error: {err}"), max_line_w),
+            Style::default().fg(STATUS_ERR),
         )));
     }
 
@@ -1451,22 +1366,18 @@ fn draw_daemon_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut
     );
     m_lines.push(Line::from(Span::styled(
         truncate_chars(&sess, max_line_w),
-        Style::default().fg(MUTED).bg(SURFACE),
+        Style::default().fg(MUTED),
     )));
 
-    frame.render_widget(Paragraph::new(m_lines).style(Style::default().bg(SURFACE)), m_inner);
+    frame.render_widget(Paragraph::new(m_lines), m_inner);
 
-    // Logs card
-    let log_title = if rows[2].width >= 76 {
-        " DAEMON LOGS (auto-refresh 2.5s · wheel to scroll) "
+    // Logs pane
+    let log_title = if rows[2].width >= 74 {
+        "Daemon Logs (auto-refresh 2.5s · scroll wheel)"
     } else {
-        " DAEMON LOGS "
+        "Daemon Logs"
     };
-    let logs_block = Block::default()
-        .title(Span::styled(log_title, Style::default().fg(MUTED)))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(BORDER))
-        .style(Style::default().bg(SURFACE));
+    let logs_block = rounded_block(log_title, false);
     let logs_inner = logs_block.inner(rows[2]);
     frame.render_widget(logs_block, rows[2]);
     hitmap.logs_area = logs_inner;
@@ -1478,7 +1389,7 @@ fn draw_daemon_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut
     };
     let fw = follow_lbl.chars().count() as u16;
     if rows[2].width > fw + 18 {
-        render_button(
+        render_action(
             frame,
             Rect::new(rows[2].right() - fw - 2, rows[2].y, fw, 1),
             follow_lbl,
@@ -1490,10 +1401,7 @@ fn draw_daemon_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut
 
     if snap.log_lines.is_empty() {
         frame.render_widget(
-            Paragraph::new(Span::styled(
-                "No daemon logs yet.",
-                Style::default().fg(MUTED).bg(SURFACE),
-            )),
+            Paragraph::new(Span::styled("No daemon logs yet.", Style::default().fg(MUTED))),
             logs_inner.inner(Margin::new(1, 0)),
         );
     } else {
@@ -1511,10 +1419,7 @@ fn draw_daemon_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut
                 } else {
                     TEXT_2
                 };
-                Line::from(Span::styled(
-                    truncate_chars(l, log_w),
-                    Style::default().fg(col).bg(SURFACE),
-                ))
+                Line::from(Span::styled(truncate_chars(l, log_w), Style::default().fg(col)))
             })
             .collect();
         let visible_h = logs_inner.height.max(1) as usize;
@@ -1526,16 +1431,12 @@ fn draw_daemon_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut
                 .min(styled_logs.len().saturating_sub(visible_h) as u16)
         };
         frame.render_widget(
-            Paragraph::new(styled_logs)
-                .scroll((scroll_y, 0))
-                .style(Style::default().bg(SURFACE)),
+            Paragraph::new(styled_logs).scroll((scroll_y, 0)),
             logs_inner.inner(Margin::new(1, 0)),
         );
     }
 }
 
-/// Renders a crisp 1-line recessed Obsidian input field (`▎ value`) that never overflows or
-/// collides even inside compact `80×24` terminal windows.
 fn draw_inline_field(
     frame: &mut Frame,
     rect: Rect,
@@ -1548,8 +1449,8 @@ fn draw_inline_field(
     if rect.width < 4 || rect.height == 0 {
         return None;
     }
-    let bg = if focused { SELECTED_BG } else { ELEVATED };
-    let bar_fg = if focused { ACCENT } else { BORDER_STRONG };
+    let bg = if focused { BG_SELECTED } else { BG_FIELD };
+    let bar_fg = if focused { ACCENT } else { BORDER };
     hitmap.push(rect, target);
 
     let text_w = rect.width.saturating_sub(3) as usize;
@@ -1581,21 +1482,20 @@ fn draw_settings_tab(
     ctx: &RenderCtx<'_>,
 ) -> Option<(u16, u16)> {
     let compact_h = area.height <= 21;
-    let inner = area.inner(Margin::new(2, if compact_h { 0 } else { 1 }));
+    let inner = area.inner(Margin::new(1, 0));
     if inner.width < 32 || inner.height < 16 {
         return None;
     }
 
     let rows = Layout::vertical([
-        Constraint::Length(1), // title + inline hint
-        Constraint::Length(5), // API Key card (3 inner lines)
-        Constraint::Length(6), // Pacing card (4 inner lines)
-        Constraint::Min(4),    // Environment card (2+ inner lines)
+        Constraint::Length(1), // heading
+        Constraint::Length(5), // API Key pane
+        Constraint::Length(6), // Pacing pane
+        Constraint::Min(4),    // Environment pane
     ])
     .spacing(if compact_h { 0 } else { 1 })
     .split(inner);
 
-    // Title row
     let hdr = Layout::horizontal([Constraint::Min(22), Constraint::Length(34)]).split(rows[0]);
     frame.render_widget(
         Paragraph::new(Span::styled(
@@ -1628,33 +1528,30 @@ fn draw_settings_tab(
 
     let mut cursor_pos: Option<(u16, u16)> = None;
 
-    // 1. API Key Card (exact 5 rows: border + active + input row + perm path + border)
-    let key_card = Block::default()
-        .title(Span::styled(" GEMINI API KEY ", Style::default().fg(MUTED)))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(BORDER))
-        .style(Style::default().bg(SURFACE));
+    // 1. Gemini API Key pane
+    let key_focused = state.settings_field == SettingsField::ApiKey;
+    let key_card = rounded_block("GEMINI API KEY", key_focused);
     let ki = key_card.inner(rows[1]).inner(Margin::new(1, 0));
     frame.render_widget(key_card, rows[1]);
 
     if ki.height >= 3 {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("Active key: ", Style::default().fg(MUTED).bg(SURFACE)),
+                Span::styled("Active key: ", Style::default().fg(MUTED)),
                 Span::styled(
                     truncate_chars(&key_status, ki.width.saturating_sub(12) as usize),
-                    Style::default().fg(TEXT).bg(SURFACE),
+                    Style::default().fg(TEXT),
                 ),
             ])),
             Rect::new(ki.x, ki.y, ki.width, 1),
         );
 
-        let btn_clear_w = 7u16;
+        let btn_clear_w = 5u16;
         let btn_save_w = 10u16;
-        let btn_eye_w = 6u16;
+        let btn_eye_w = 4u16;
         let inp_w = ki
             .width
-            .saturating_sub(btn_clear_w + btn_save_w + btn_eye_w + 3)
+            .saturating_sub(btn_clear_w + btn_save_w + btn_eye_w + 5)
             .max(12);
         let inp_rect = Rect::new(ki.x, ki.y + 1, inp_w, 1);
         if let Some(pos) = draw_inline_field(
@@ -1662,21 +1559,21 @@ fn draw_settings_tab(
             inp_rect,
             &state.api_key_input,
             "Paste Gemini API key…",
-            state.settings_field == SettingsField::ApiKey,
+            key_focused,
             hitmap,
             ClickTarget::SettingsField(SettingsField::ApiKey),
         ) {
             cursor_pos = Some(pos);
         }
 
-        let mut bx = inp_rect.right() + 1;
+        let mut bx = inp_rect.right() + 2;
         let eye_lbl = if state.api_key_input.is_masked_hidden() {
-            " Show "
+            "Show"
         } else {
-            " Hide "
+            "Hide"
         };
         if bx + btn_eye_w <= ki.right() {
-            render_button(
+            render_action(
                 frame,
                 Rect::new(bx, ki.y + 1, btn_eye_w, 1),
                 eye_lbl,
@@ -1684,10 +1581,10 @@ fn draw_settings_tab(
                 hitmap,
                 ClickTarget::SettingsToggleReveal,
             );
-            bx += btn_eye_w + 1;
+            bx += btn_eye_w + 2;
         }
         if bx + btn_save_w <= ki.right() {
-            render_button(
+            render_action(
                 frame,
                 Rect::new(bx, ki.y + 1, btn_save_w, 1),
                 " Save Key ",
@@ -1695,13 +1592,13 @@ fn draw_settings_tab(
                 hitmap,
                 ClickTarget::SettingsSaveKey,
             );
-            bx += btn_save_w + 1;
+            bx += btn_save_w + 2;
         }
         if bx + btn_clear_w <= ki.right() {
-            render_button(
+            render_action(
                 frame,
                 Rect::new(bx, ki.y + 1, btn_clear_w, 1),
-                " Clear ",
+                "Clear",
                 false,
                 hitmap,
                 ClickTarget::SettingsClearKey,
@@ -1714,21 +1611,15 @@ fn draw_settings_tab(
                     &format!("Stored with 0600 permissions at {}", ctx.config_path.display()),
                     ki.width as usize,
                 ),
-                Style::default().fg(MUTED).bg(SURFACE),
+                Style::default().fg(MUTED),
             )),
             Rect::new(ki.x, ki.y + 2, ki.width, 1),
         );
     }
 
-    // 2. Pacing & Rate Limiting Card (exact 6 rows: border + 2 label/field pairs + border)
-    let pace_card = Block::default()
-        .title(Span::styled(
-            " DAEMON PACING (0 = UNLIMITED) ",
-            Style::default().fg(MUTED),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(BORDER))
-        .style(Style::default().bg(SURFACE));
+    // 2. Daemon Pacing pane
+    let pace_focused = !key_focused;
+    let pace_card = rounded_block("DAEMON PACING (0 = UNLIMITED)", pace_focused);
     let pi = pace_card.inner(rows[2]).inner(Margin::new(1, 0));
     frame.render_widget(pace_card, rows[2]);
 
@@ -1737,8 +1628,8 @@ fn draw_settings_tab(
     if rows[2].width > unlim_w + free_w + 34 {
         let u_rect = Rect::new(rows[2].right() - unlim_w - 2, rows[2].y, unlim_w, 1);
         let f_rect = Rect::new(u_rect.x - free_w - 1, rows[2].y, free_w, 1);
-        render_button(frame, f_rect, " Free Tier ", false, hitmap, ClickTarget::SettingsPresetFree);
-        render_button(
+        render_action(frame, f_rect, " Free Tier ", false, hitmap, ClickTarget::SettingsPresetFree);
+        render_action(
             frame,
             u_rect,
             " Unlimited ",
@@ -1763,7 +1654,7 @@ fn draw_settings_tab(
             (top_cols[2], "Daily RPD Limit", &state.rpd_input, SettingsField::Rpd),
         ] {
             frame.render_widget(
-                Paragraph::new(Span::styled(lbl, Style::default().fg(TEXT_2).bg(SURFACE))),
+                Paragraph::new(Span::styled(lbl, Style::default().fg(TEXT_2))),
                 Rect::new(col_r.x, col_r.y, col_r.width, 1),
             );
             if let Some(pos) = draw_inline_field(
@@ -1802,7 +1693,7 @@ fn draw_settings_tab(
             ),
         ] {
             frame.render_widget(
-                Paragraph::new(Span::styled(lbl, Style::default().fg(TEXT_2).bg(SURFACE))),
+                Paragraph::new(Span::styled(lbl, Style::default().fg(TEXT_2))),
                 Rect::new(col_r.x, col_r.y, col_r.width, 1),
             );
             if let Some(pos) = draw_inline_field(
@@ -1820,7 +1711,7 @@ fn draw_settings_tab(
 
         let save_w = 14u16.min(bot_cols[2].width);
         let save_rect = Rect::new(bot_cols[2].x, bot_cols[2].y + 1, save_w, 1);
-        render_button(
+        render_action(
             frame,
             save_rect,
             " Save & Apply ",
@@ -1830,29 +1721,21 @@ fn draw_settings_tab(
         );
     }
 
-    // 3. Environment & External Tools Card
-    let env_card = Block::default()
-        .title(Span::styled(" ENVIRONMENT & TOOLS ", Style::default().fg(MUTED)))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(BORDER))
-        .style(Style::default().bg(SURFACE));
+    // 3. Environment & Tools pane
+    let env_card = rounded_block("ENVIRONMENT & TOOLS", false);
     let ei = env_card.inner(rows[3]).inner(Margin::new(1, 0));
     frame.render_widget(env_card, rows[3]);
 
-    let mut tool_spans = vec![Span::styled("Tools: ", Style::default().fg(MUTED).bg(SURFACE))];
+    let mut tool_spans = vec![Span::styled("Tools: ", Style::default().fg(MUTED))];
     for known in ["ffmpeg", "ffprobe", "soffice", "magick", "heif-convert"] {
         let present = tools.iter().any(|t| t == known);
         tool_spans.push(Span::styled(
             if present { "● " } else { "○ " },
-            Style::default()
-                .fg(if present { STATUS_OK } else { MUTED })
-                .bg(SURFACE),
+            Style::default().fg(if present { STATUS_OK } else { MUTED }),
         ));
         tool_spans.push(Span::styled(
             format!("{known}  "),
-            Style::default()
-                .fg(if present { TEXT_2 } else { MUTED })
-                .bg(SURFACE),
+            Style::default().fg(if present { TEXT_2 } else { MUTED }),
         ));
     }
 
@@ -1860,14 +1743,13 @@ fn draw_settings_tab(
         Paragraph::new(vec![
             Line::from(tool_spans),
             Line::from(vec![
-                Span::styled("Index DB: ", Style::default().fg(MUTED).bg(SURFACE)),
+                Span::styled("Index DB: ", Style::default().fg(MUTED)),
                 Span::styled(
                     truncate_middle(&ctx.db_path.display().to_string(), ei.width.saturating_sub(11) as usize),
-                    Style::default().fg(TEXT_2).bg(SURFACE),
+                    Style::default().fg(TEXT_2),
                 ),
             ]),
-        ])
-        .style(Style::default().bg(SURFACE)),
+        ]),
         ei,
     );
 
@@ -1887,17 +1769,18 @@ fn draw_modal(
             hitmap.push(popup, ClickTarget::ModalSurface);
             let blk = Block::default()
                 .title(Span::styled(
-                    " KEYBOARD & MOUSE CONTROLS ",
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    " Keyboard & Mouse Controls ",
+                    Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD),
                 ))
                 .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(ACCENT))
-                .style(Style::default().bg(SURFACE));
+                .style(Style::default().bg(BG_MODAL));
             let inner = blk.inner(popup);
             frame.render_widget(blk, popup);
 
             let close_rect = Rect::new(popup.right().saturating_sub(9), popup.y, 7, 1);
-            render_button(frame, close_rect, " Close ", true, hitmap, ClickTarget::ModalCancel);
+            render_action(frame, close_rect, " Close ", true, hitmap, ClickTarget::ModalCancel);
 
             let cols = Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)])
                 .spacing(1)
@@ -1905,8 +1788,8 @@ fn draw_modal(
 
             let row = |k: &'static str, d: &'static str| {
                 Line::from(vec![
-                    Span::styled(format!("{k:<12} "), Style::default().fg(ACCENT).bg(SURFACE)),
-                    Span::styled(d, Style::default().fg(TEXT_2).bg(SURFACE)),
+                    Span::styled(format!("{k:<12} "), Style::default().fg(ACCENT).bg(BG_MODAL)),
+                    Span::styled(d, Style::default().fg(TEXT_2).bg(BG_MODAL)),
                 ])
             };
             let kb_lines = vec![
@@ -1914,7 +1797,7 @@ fn draw_modal(
                     "KEYBOARD",
                     Style::default()
                         .fg(TEXT)
-                        .bg(SURFACE)
+                        .bg(BG_MODAL)
                         .add_modifier(Modifier::BOLD),
                 )),
                 row("Alt+1..4", "Switch workspace tabs"),
@@ -1935,7 +1818,7 @@ fn draw_modal(
                     "MOUSE",
                     Style::default()
                         .fg(TEXT)
-                        .bg(SURFACE)
+                        .bg(BG_MODAL)
                         .add_modifier(Modifier::BOLD),
                 )),
                 row("Click tab", "Switch workspace views"),
@@ -1943,21 +1826,21 @@ fn draw_modal(
                 row("Click row", "Select & preview"),
                 row("Double-clk", "Open file (xdg-open)"),
                 row("Wheel", "Scroll under cursor"),
-                row("Drag │", "Resize split divider"),
+                row("Drag gap", "Resize split panes"),
                 row("Click field", "Focus & place cursor"),
                 row("Paste", "Paste API key or path"),
                 Line::from(""),
                 Line::from(Span::styled(
                     "Esc, F1, or click outside",
-                    Style::default().fg(MUTED).bg(SURFACE),
+                    Style::default().fg(MUTED).bg(BG_MODAL),
                 )),
                 Line::from(Span::styled(
                     "to dismiss this dialog.",
-                    Style::default().fg(MUTED).bg(SURFACE),
+                    Style::default().fg(MUTED).bg(BG_MODAL),
                 )),
             ];
-            frame.render_widget(Paragraph::new(kb_lines).style(Style::default().bg(SURFACE)), cols[0]);
-            frame.render_widget(Paragraph::new(mouse_lines).style(Style::default().bg(SURFACE)), cols[1]);
+            frame.render_widget(Paragraph::new(kb_lines).style(Style::default().bg(BG_MODAL)), cols[0]);
+            frame.render_widget(Paragraph::new(mouse_lines).style(Style::default().bg(BG_MODAL)), cols[1]);
             None
         }
         Some(Modal::PathPicker {
@@ -1971,17 +1854,18 @@ fn draw_modal(
             frame.render_widget(Clear, popup);
             hitmap.push(popup, ClickTarget::ModalSurface);
             let title = match kind {
-                PathPickerKind::WatchFolder => " ADD WATCHED FOLDER (Tab to complete) ",
-                PathPickerKind::MediaAttachment => " ATTACH IMAGE / AUDIO / VIDEO (Tab to complete) ",
+                PathPickerKind::WatchFolder => " Add Watched Folder (Tab to complete) ",
+                PathPickerKind::MediaAttachment => " Attach Media Query (Tab to complete) ",
             };
             let blk = Block::default()
                 .title(Span::styled(
                     title,
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD),
                 ))
                 .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(ACCENT))
-                .style(Style::default().bg(SURFACE));
+                .style(Style::default().bg(BG_MODAL));
             let inner = blk.inner(popup);
             frame.render_widget(blk, popup);
 
@@ -2005,7 +1889,7 @@ fn draw_modal(
 
             frame.render_widget(
                 Paragraph::new("─".repeat(parts[1].width as usize))
-                    .style(Style::default().fg(BORDER).bg(SURFACE)),
+                    .style(Style::default().fg(BORDER).bg(BG_MODAL)),
                 parts[1],
             );
 
@@ -2015,7 +1899,7 @@ fn draw_modal(
                 frame.render_widget(
                     Paragraph::new(Span::styled(
                         "No matching entries in this directory.",
-                        Style::default().fg(MUTED).bg(SURFACE),
+                        Style::default().fg(MUTED).bg(BG_MODAL),
                     )),
                     parts[2],
                 );
@@ -2031,7 +1915,7 @@ fn draw_modal(
                     let sel = *selected_candidate == Some(real_i);
                     let is_parent = cand == "../";
                     let is_dir = cand.ends_with('/');
-                    let bg = if sel { SELECTED_BG } else { SURFACE };
+                    let bg = if sel { BG_SELECTED } else { BG_MODAL };
                     let r = Rect::new(parts[2].x, parts[2].y + vis_i as u16, parts[2].width, 1);
                     let icon = if is_parent {
                         "◂ "
@@ -2046,7 +1930,7 @@ fn draw_modal(
                         truncate_middle(cand, parts[2].width.saturating_sub(3) as usize)
                     };
                     let fg = if sel {
-                        ACCENT
+                        ACCENT_SOFT
                     } else if is_dir {
                         TEXT
                     } else {
@@ -2074,16 +1958,16 @@ fn draw_modal(
                 PathPickerKind::MediaAttachment => " Attach ↵ ",
             };
             let cw = confirm_lbl.chars().count() as u16;
-            let cancel_w = 10u16;
+            let cancel_w = 8u16;
             let confirm_rect = Rect::new(parts[3].right().saturating_sub(cw), parts[3].y, cw, 1);
             let cancel_rect = Rect::new(
-                confirm_rect.x.saturating_sub(cancel_w + 1),
+                confirm_rect.x.saturating_sub(cancel_w + 2),
                 parts[3].y,
                 cancel_w,
                 1,
             );
-            render_button(frame, cancel_rect, " Cancel ", false, hitmap, ClickTarget::ModalCancel);
-            render_button(frame, confirm_rect, confirm_lbl, true, hitmap, ClickTarget::ModalConfirm);
+            render_action(frame, cancel_rect, "Cancel", false, hitmap, ClickTarget::ModalCancel);
+            render_action(frame, confirm_rect, confirm_lbl, true, hitmap, ClickTarget::ModalConfirm);
 
             let hint_w = cancel_rect.x.saturating_sub(parts[3].x + 1);
             frame.render_widget(
@@ -2092,7 +1976,7 @@ fn draw_modal(
                         "Tab complete · Click/wheel to browse · Enter confirm",
                         hint_w as usize,
                     ),
-                    Style::default().fg(MUTED).bg(SURFACE),
+                    Style::default().fg(MUTED).bg(BG_MODAL),
                 )),
                 Rect::new(parts[3].x, parts[3].y, hint_w, 1),
             );
@@ -2104,17 +1988,8 @@ fn draw_modal(
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
-    let rule = Rect { height: 1, ..area };
-    let bar = Rect {
-        y: area.y + 1,
-        height: 1,
-        ..area
-    };
-    frame.render_widget(hairline(area.width), rule);
-    frame.render_widget(Block::default().style(Style::default().bg(SURFACE)), bar);
-
     let right_badge: Option<(String, Color)> = if let Some((msg, is_err)) = state.active_toast() {
-        Some((format!(" {msg} "), if is_err { STATUS_WARN } else { ACCENT }))
+        Some((format!(" {msg} "), if is_err { STATUS_WARN } else { ACCENT_SOFT }))
     } else if state.tab == AppTab::Search && !state.hits.is_empty() {
         let tag = if state.is_semantic_current() {
             "semantic"
@@ -2128,16 +2003,16 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
 
     let right_w = right_badge
         .as_ref()
-        .map(|(s, _)| (s.chars().count() as u16).min(bar.width / 2))
+        .map(|(s, _)| (s.chars().count() as u16).min(area.width / 2))
         .unwrap_or(0);
-    let cols = Layout::horizontal([Constraint::Min(10), Constraint::Length(right_w)]).split(bar);
+    let cols = Layout::horizontal([Constraint::Min(10), Constraint::Length(right_w)]).split(area);
 
-    let key = |k: &'static str| Span::styled(k, Style::default().fg(TEXT).bg(SURFACE));
-    let lbl = |l: &'static str| Span::styled(l, Style::default().fg(MUTED).bg(SURFACE));
+    let key = |k: &'static str| Span::styled(k, Style::default().fg(TEXT_2));
+    let lbl = |l: &'static str| Span::styled(l, Style::default().fg(MUTED));
 
     let hints = match state.tab {
         AppTab::Search => Line::from(vec![
-            Span::styled(" ", Style::default().bg(SURFACE)),
+            Span::raw(" "),
             key("↵"),
             lbl(" search/open  "),
             key("↑↓"),
@@ -2154,7 +2029,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
             lbl(" help"),
         ]),
         AppTab::Folders => Line::from(vec![
-            Span::styled(" ", Style::default().bg(SURFACE)),
+            Span::raw(" "),
             key("a"),
             lbl(" add  "),
             key("r"),
@@ -2167,22 +2042,22 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
             lbl(" quit"),
         ]),
         AppTab::Daemon => Line::from(vec![
-            Span::styled(" ", Style::default().bg(SURFACE)),
+            Span::raw(" "),
             key("s"),
-            lbl(" start/restart  "),
+            lbl(" restart  "),
             key("x"),
             lbl(" stop  "),
             key("i"),
             lbl(" service  "),
             key("f"),
             lbl(" follow  "),
-            key("↑↓/wheel"),
+            key("wheel"),
             lbl(" logs  "),
             key("q"),
             lbl(" quit"),
         ]),
         AppTab::Settings => Line::from(vec![
-            Span::styled(" ", Style::default().bg(SURFACE)),
+            Span::raw(" "),
             key("Tab"),
             lbl(" field  "),
             key("Enter"),
@@ -2195,17 +2070,24 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
             lbl(" quit"),
         ]),
     };
-    frame.render_widget(Paragraph::new(hints).style(Style::default().bg(SURFACE)), cols[0]);
+    frame.render_widget(Paragraph::new(hints), cols[0]);
 
     if let Some((text, col)) = right_badge {
         frame.render_widget(
             Paragraph::new(Span::styled(
                 truncate_chars(&text, cols[1].width as usize),
-                Style::default().fg(col).bg(SURFACE),
+                Style::default().fg(col),
             ))
             .alignment(Alignment::Right),
             cols[1],
         );
+    }
+}
+
+fn split_rel(rel: &str) -> (String, String) {
+    match rel.rsplit_once('/') {
+        Some((dir, name)) => (name.to_string(), dir.to_string()),
+        None => (rel.to_string(), String::new()),
     }
 }
 
@@ -2223,18 +2105,6 @@ fn centered_rect(area: Rect, max_w: u16, max_h: u16) -> Rect {
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 2;
     Rect::new(x, y, w, h)
-}
-
-fn mini_bar(ratio: f32, width: usize) -> String {
-    let filled = ((ratio.clamp(0.0, 1.0) * width as f32).round() as usize).min(width);
-    let mut s = String::with_capacity(width * 3);
-    for _ in 0..filled {
-        s.push('█');
-    }
-    for _ in filled..width {
-        s.push('░');
-    }
-    s
 }
 
 fn wide_bar(ratio: f32, width: usize) -> String {

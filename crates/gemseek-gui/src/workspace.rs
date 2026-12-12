@@ -1,5 +1,7 @@
-//! Full-featured desktop workspace window (`gemseek-gui`), opened via the desktop app icon.
-//! Supports Search, Folders & Index, Daemon & Usage, Settings & API Key, and F11 fullscreen.
+//! Full-featured native desktop workspace (`gemseek-gui`).
+//! Redesigned around GNOME Libadwaita Dark (Blue Accent) × Zed principles:
+//! full-height sidebar split view, circular Adwaita window controls, `Adwaita Sans` /
+//! `Adwaita Mono` typography, generous spacing, borderless segmented filters, and boxed cards.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,8 +12,7 @@ use gemseek::config::{
 };
 use gemseek::db::Db;
 use gemseek::desktop::{
-    format_bytes, format_eta, kind_filter_label, mode_label, next_kind_filter, next_mode,
-    score_label,
+    format_bytes, format_eta, kind_filter_label, next_kind_filter, next_mode, score_label,
 };
 use gemseek::gemini::GeminiClient;
 use gemseek::rate_limit::RateLimitConfig;
@@ -34,10 +35,11 @@ use crate::state::{
 };
 use crate::text_input::{InputEdit, TextBuffer};
 use crate::theme::{
-    ACCENT, ACCENT_DIM, BG_CANVAS, BG_ELEVATED, BG_HOVER, BG_PILL, BG_SELECTED, BG_SURFACE, BORDER,
-    BORDER_STRONG, STATUS_ERR, STATUS_OK, STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
-    daemon_status_color, hairline_h, hairline_v, key_hint, kind_badge, progress_bar,
-    section_heading, status_dot,
+    ACCENT, ACCENT_HOVER, ACCENT_TEXT, ACCENT_TINT, BG_CARD, BG_ELEVATED, BG_HOVER, BG_INPUT,
+    BG_SELECTED, BG_SIDEBAR, BG_WINDOW, BORDER, BORDER_STRONG, CLOSE_HOVER, FONT_MONO, FONT_UI,
+    STATUS_ERR, STATUS_OK, STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
+    daemon_status_color, hairline_h, hairline_v, key_hint, kind_badge, kind_color, kind_dot,
+    progress_bar, section_heading, split_rel_path, status_dot,
 };
 
 const WORKSPACE_LIMIT: usize = 50;
@@ -126,9 +128,9 @@ impl WorkspaceView {
                 s.daemon.concurrency.to_string(),
             ),
             None => (
-                "90".into(),
-                "27000".into(),
-                "950".into(),
+                DEFAULT_RPM_LIMIT.to_string(),
+                DEFAULT_TPM_LIMIT.to_string(),
+                DEFAULT_RPD_LIMIT.to_string(),
                 "60".into(),
                 "4".into(),
             ),
@@ -174,7 +176,6 @@ impl WorkspaceView {
             banner: None,
             poll_generation: 0,
         };
-        // Populate full folder progress & ETA off the UI thread immediately after opening.
         view.refresh_snapshot(cx);
         view
     }
@@ -297,7 +298,6 @@ impl WorkspaceView {
             .map(|m| format_bytes(m.len()));
         self.preview_for = want;
 
-        // Immediately display local images; render PDF page / video frame thumbnails off-thread.
         self.thumb_seq = self.thumb_seq.wrapping_add(1);
         let seq = self.thumb_seq;
         let Some(hit) = self.selected_hit().cloned() else {
@@ -599,7 +599,13 @@ impl WorkspaceView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    run_daemon_control(action, &db_path, &config_path, req_model.as_deref(), req_dim)
+                    run_daemon_control(
+                        action,
+                        &db_path,
+                        &config_path,
+                        req_model.as_deref(),
+                        req_dim,
+                    )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -724,6 +730,7 @@ impl WorkspaceView {
             AppTab::Settings => self.handle_settings_key(ev, cx),
             AppTab::Folders | AppTab::Daemon => {
                 if ctrl && ks.key == "r" {
+                    invalidate_progress_cache();
                     self.refresh_snapshot(cx);
                 }
             }
@@ -825,7 +832,7 @@ impl WorkspaceView {
                 "y" => {
                     if let Some(hit) = self.selected_hit() {
                         cx.write_to_clipboard(ClipboardItem::new_string(hit.path.clone()));
-                        self.set_banner("Copied path", false);
+                        self.set_banner("Copied full path", false);
                         cx.notify();
                     }
                     return;
@@ -914,107 +921,6 @@ impl WorkspaceView {
         }
     }
 
-    fn render_titlebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (dot_col, daemon_summary) = match &self.snapshot {
-            Some(s) => {
-                let st = if s.daemon.running {
-                    s.daemon.state.as_str()
-                } else {
-                    "stopped"
-                };
-                (
-                    daemon_status_color(s.daemon.running, &s.daemon.state),
-                    format!(
-                        "daemon {st} · {}/{} RPD",
-                        s.daemon.daily_calls_count, s.daemon.rpd_limit
-                    ),
-                )
-            }
-            None => (TEXT_MUTED, "initializing".into()),
-        };
-
-        div()
-            .w_full()
-            .h(px(38.0))
-            .px(px(14.0))
-            .bg(c(BG_SURFACE))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                window.start_window_move();
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .w(px(8.0))
-                            .h(px(8.0))
-                            .rounded(px(2.0))
-                            .bg(c(ACCENT)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c(TEXT_PRIMARY))
-                            .child("gemseek"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(14.0))
-                    .child(
-                        div()
-                            .id("titlebar-daemon-pill")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .bg(c(BG_ELEVATED))
-                            .border_1()
-                            .border_color(c(BORDER))
-                            .hover(|s| s.bg(c(BG_HOVER)))
-                            .cursor_pointer()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.switch_tab(AppTab::Daemon, cx);
-                            }))
-                            .child(status_dot(dot_col))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(c(TEXT_SECONDARY))
-                                    .child(daemon_summary),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(win_btn("win-min", "—", |window, _| window.minimize_window()))
-                            .child(win_btn("win-full", "□", |window, _| {
-                                window.toggle_fullscreen();
-                            }))
-                            .child(win_btn("win-close", "×", |_, cx| cx.quit())),
-                    ),
-            )
-            .into_any_element()
-    }
-
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let nav_item = |id: &'static str, shortcut: &'static str, label: &'static str, target: AppTab| {
             let active = self.tab == target;
@@ -1022,11 +928,9 @@ impl WorkspaceView {
                 .id(id)
                 .w_full()
                 .px(px(12.0))
-                .py(px(8.0))
-                .rounded(px(5.0))
-                .bg(if active { c(BG_SELECTED) } else { c(BG_SURFACE) })
-                .border_l_2()
-                .border_color(if active { c(ACCENT) } else { c(BG_SURFACE) })
+                .py(px(9.0))
+                .rounded(px(8.0))
+                .bg(if active { c(BG_SELECTED) } else { c(BG_SIDEBAR) })
                 .hover(move |s| {
                     if active {
                         s.bg(c(BG_SELECTED))
@@ -1044,9 +948,9 @@ impl WorkspaceView {
                 }))
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(13.5))
                         .font_weight(if active {
-                            FontWeight::MEDIUM
+                            FontWeight::SEMIBOLD
                         } else {
                             FontWeight::NORMAL
                         })
@@ -1059,8 +963,13 @@ impl WorkspaceView {
                 )
                 .child(
                     div()
+                        .font_family(FONT_MONO)
                         .text_size(px(10.5))
-                        .text_color(c(TEXT_MUTED))
+                        .text_color(if active {
+                            c(ACCENT_TEXT)
+                        } else {
+                            c(TEXT_MUTED)
+                        })
                         .child(shortcut),
                 )
         };
@@ -1085,67 +994,79 @@ impl WorkspaceView {
                 };
                 (
                     ratio,
-                    format!("{}/{} RPD", s.daemon.daily_calls_count, s.daemon.rpd_limit),
+                    format!("{}/{}", s.daemon.daily_calls_count, s.daemon.rpd_limit),
                     format_bytes(s.status.db_size_bytes),
-                    format!("{files} indexed {files_lbl}"),
+                    format!("{files} {files_lbl}"),
                     fp,
                 )
             }
-            None => (
-                0.0,
-                "0/950 RPD".into(),
-                "0 B".into(),
-                "0 files".into(),
-                None,
-            ),
+            None => (0.0, "0/950".into(), "0 B".into(), "0 files".into(), None),
         };
 
-        let mut sidebar_footer = div()
+        let mut summary_card = div()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(c(BG_WINDOW))
+            .border_1()
+            .border_color(c(BORDER))
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .pt(px(10.0))
-            .border_t_1()
-            .border_color(c(BORDER));
+            .gap(px(9.0));
 
         if let Some((ratio, lbl, done)) = folder_prog {
-            sidebar_footer = sidebar_footer
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_between()
-                        .text_size(px(11.0))
-                        .text_color(c(TEXT_SECONDARY))
-                        .child("Folders")
-                        .child(
-                            div()
-                                .text_color(if done { c(STATUS_OK) } else { c(ACCENT) })
-                                .child(lbl),
-                        ),
-                )
-                .child(progress_bar(ratio, if done { STATUS_OK } else { ACCENT }));
+            summary_card = summary_card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .text_size(px(11.5))
+                            .child(div().text_color(c(TEXT_SECONDARY)).child("Indexing"))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if done { c(STATUS_OK) } else { c(ACCENT_TEXT) })
+                                    .child(lbl),
+                            ),
+                    )
+                    .child(progress_bar(ratio, if done { STATUS_OK } else { ACCENT })),
+            );
         }
 
-        sidebar_footer = sidebar_footer
+        summary_card = summary_card
             .child(
                 div()
                     .flex()
-                    .flex_row()
-                    .justify_between()
-                    .text_size(px(11.0))
-                    .text_color(c(TEXT_SECONDARY))
-                    .child("Daily Quota")
-                    .child(rpd_text),
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .text_size(px(11.5))
+                            .child(div().text_color(c(TEXT_SECONDARY)).child("Daily RPD"))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .child(rpd_text),
+                            ),
+                    )
+                    .child(progress_bar(
+                        rpd_ratio,
+                        if rpd_ratio >= 0.95 {
+                            STATUS_WARN
+                        } else {
+                            ACCENT
+                        },
+                    )),
             )
-            .child(progress_bar(
-                rpd_ratio,
-                if rpd_ratio >= 0.95 {
-                    STATUS_WARN
-                } else {
-                    ACCENT
-                },
-            ))
             .child(
                 div()
                     .flex()
@@ -1158,11 +1079,10 @@ impl WorkspaceView {
             );
 
         div()
-            .w(px(188.0))
+            .w(px(232.0))
             .h_full()
             .flex_shrink_0()
-            .bg(c(BG_SURFACE))
-            .p(px(10.0))
+            .bg(c(BG_SIDEBAR))
             .flex()
             .flex_col()
             .justify_between()
@@ -1170,48 +1090,295 @@ impl WorkspaceView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
-                    .child(nav_item("nav-search", "^1", "Search", AppTab::Search))
-                    .child(nav_item("nav-folders", "^2", "Folders", AppTab::Folders))
-                    .child(nav_item("nav-daemon", "^3", "Daemon & Usage", AppTab::Daemon))
-                    .child(nav_item("nav-settings", "^4", "Settings", AppTab::Settings)),
+                    .child(
+                        // Full-height Libadwaita sidebar brand header (draggable)
+                        div()
+                            .w_full()
+                            .h(px(52.0))
+                            .px(px(16.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.start_window_move();
+                            })
+                            .child(
+                                div()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(6.0))
+                                    .bg(c(ACCENT))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.0))
+                                    .line_height(gpui::relative(1.0))
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .flex_shrink_0()
+                                    .child("◆"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child("Gemseek"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .pt(px(4.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(nav_item("nav-search", "^1", "Search", AppTab::Search))
+                            .child(nav_item("nav-folders", "^2", "Folders", AppTab::Folders))
+                            .child(nav_item("nav-daemon", "^3", "Daemon", AppTab::Daemon))
+                            .child(nav_item("nav-settings", "^4", "Settings", AppTab::Settings)),
+                    ),
             )
-            .child(sidebar_footer)
+            .child(div().p(px(12.0)).child(summary_card))
             .into_any_element()
     }
 
-    fn render_search_tab(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut filter_bar = div()
+    fn render_headerbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let title = match self.tab {
+            AppTab::Search => "Search",
+            AppTab::Folders => "Folders & Index",
+            AppTab::Daemon => "Daemon & Usage",
+            AppTab::Settings => "Settings",
+        };
+        let (dot_col, daemon_summary) = match &self.snapshot {
+            Some(s) => {
+                let st = if s.daemon.running {
+                    s.daemon.state.as_str()
+                } else {
+                    "stopped"
+                };
+                (daemon_status_color(s.daemon.running, &s.daemon.state), st.to_string())
+            }
+            None => (TEXT_MUTED, "offline".into()),
+        };
+
+        div()
             .w_full()
-            .px(px(16.0))
-            .py(px(8.0))
-            .bg(c(BG_SURFACE))
+            .h(px(52.0))
+            .px(px(20.0))
+            .bg(c(BG_WINDOW))
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .gap(px(8.0));
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.start_window_move();
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_PRIMARY))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .id("header-daemon-pill")
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .bg(c(BG_CARD))
+                            .hover(|s| s.bg(c(BG_HOVER)))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.switch_tab(AppTab::Daemon, cx);
+                            }))
+                            .child(status_dot(dot_col))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .child(daemon_summary),
+                            ),
+                    ),
+            )
+            .child(
+                // Authentic GNOME Adwaita circular window buttons
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(adw_win_btn("win-min", "−", false, |window, _| {
+                        window.minimize_window();
+                    }))
+                    .child(adw_win_btn("win-full", "□", false, |window, _| {
+                        window.toggle_fullscreen();
+                    }))
+                    .child(adw_win_btn("win-close", "×", true, |_, cx| cx.quit())),
+            )
+            .into_any_element()
+    }
 
-        let mut kind_pills = div().flex().flex_row().items_center().gap(px(5.0));
-        let all_opts: Vec<Option<FileKind>> = std::iter::once(None)
-            .chain(FileKind::ALL.into_iter().map(Some))
-            .collect();
-        for (i, opt) in all_opts.into_iter().enumerate() {
+    fn render_search_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        // 1. Sleek single recessed search well + borderless segmented filter strip
+        let mut input_well = div()
+            .w_full()
+            .h(px(44.0))
+            .px(px(14.0))
+            .rounded(px(10.0))
+            .bg(c(BG_INPUT))
+            .border_1()
+            .border_color(if self.searching { c(ACCENT) } else { c(BORDER_STRONG) })
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(ACCENT_TEXT))
+                    .child("›"),
+            )
+            .child(self.query.render_inline(
+                "Search files, code, lyrics, quotes, concepts… (Enter for Gemini)",
+                true,
+                14.5,
+            ));
+
+        if let Some(att) = &self.media {
+            input_well = input_well.child(
+                div()
+                    .id("ws-clear-media")
+                    .px(px(9.0))
+                    .py(px(3.5))
+                    .rounded(px(6.0))
+                    .bg(c(ACCENT_TINT))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(ACCENT_TEXT))
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.media = None;
+                        this.semantic_key = None;
+                        this.trigger_local_search(cx);
+                    }))
+                    .child(format!("{} ×", att.short_label())),
+            );
+        }
+
+        if !self.query.is_empty() {
+            input_well = input_well.child(
+                div()
+                    .id("ws-clear-query")
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded_full()
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(14.0))
+                    .text_color(c(TEXT_MUTED))
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.query.clear();
+                        this.media = None;
+                        this.semantic_key = None;
+                        this.trigger_local_search(cx);
+                    }))
+                    .child("×"),
+            );
+        }
+
+        if self.searching {
+            input_well = input_well.child(
+                div()
+                    .px(px(10.0))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(ACCENT_TEXT))
+                    .flex_shrink_0()
+                    .child("Searching…"),
+            );
+        } else {
+            let btn_lbl = if self.mode == SearchMode::Keyword && self.media.is_none() {
+                "Filter"
+            } else {
+                "Search"
+            };
+            input_well = input_well.child(
+                div()
+                    .id("ws-run-search")
+                    .px(px(14.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .bg(c(ACCENT))
+                    .hover(|s| s.bg(c(ACCENT_HOVER)))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(TEXT_PRIMARY))
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.trigger_semantic_search(cx);
+                    }))
+                    .child(btn_lbl),
+            );
+        }
+
+        // Borderless clean modality tabs + quiet right toggles (zero 12-box clutter!)
+        let mut kind_tabs = div().flex().flex_row().items_center().gap(px(2.0));
+        let kind_opts: [(Option<FileKind>, &'static str); 8] = [
+            (None, "All"),
+            (Some(FileKind::Text), "Text"),
+            (Some(FileKind::Code), "Code"),
+            (Some(FileKind::Doc), "Docs"),
+            (Some(FileKind::Pdf), "PDF"),
+            (Some(FileKind::Image), "Images"),
+            (Some(FileKind::Audio), "Audio"),
+            (Some(FileKind::Video), "Video"),
+        ];
+        for (i, (opt, lbl)) in kind_opts.into_iter().enumerate() {
             let active = self.kind == opt;
-            kind_pills = kind_pills.child(
+            kind_tabs = kind_tabs.child(
                 div()
                     .id(("ws-kind", i))
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
-                    .bg(if active { c(ACCENT_DIM) } else { c(BG_PILL) })
-                    .border_1()
-                    .border_color(if active { c(ACCENT) } else { c(BORDER) })
-                    .text_size(px(11.0))
-                    .text_color(if active {
-                        c(ACCENT)
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(if active { c(ACCENT_TINT) } else { c(BG_WINDOW) })
+                    .hover(move |s| {
+                        if active {
+                            s.bg(c(ACCENT_TINT))
+                        } else {
+                            s.bg(c(BG_CARD))
+                        }
+                    })
+                    .text_size(px(12.5))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
                     } else {
-                        c(TEXT_SECONDARY)
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        c(ACCENT_TEXT)
+                    } else {
+                        c(TEXT_MUTED)
                     })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1219,7 +1386,7 @@ impl WorkspaceView {
                         this.semantic_key = None;
                         this.trigger_local_search(cx);
                     }))
-                    .child(kind_filter_label(opt)),
+                    .child(lbl),
             );
         }
 
@@ -1232,13 +1399,20 @@ impl WorkspaceView {
                 div()
                     .id("ws-btn-media")
                     .px(px(9.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
-                    .bg(c(BG_ELEVATED))
-                    .border_1()
-                    .border_color(c(BORDER_STRONG))
-                    .text_size(px(11.0))
-                    .text_color(c(TEXT_SECONDARY))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(if self.media.is_some() {
+                        c(ACCENT_TINT)
+                    } else {
+                        c(BG_CARD)
+                    })
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .text_size(px(12.0))
+                    .text_color(if self.media.is_some() {
+                        c(ACCENT_TEXT)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.pick_media_attachment(cx);
@@ -1248,23 +1422,18 @@ impl WorkspaceView {
             .child(
                 div()
                     .id("ws-btn-chunks")
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
                     .bg(if self.chunks_mode {
-                        c(ACCENT_DIM)
+                        c(ACCENT_TINT)
                     } else {
-                        c(BG_PILL)
+                        c(BG_CARD)
                     })
-                    .border_1()
-                    .border_color(if self.chunks_mode {
-                        c(ACCENT)
-                    } else {
-                        c(BORDER)
-                    })
-                    .text_size(px(11.0))
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .text_size(px(12.0))
                     .text_color(if self.chunks_mode {
-                        c(ACCENT)
+                        c(ACCENT_TEXT)
                     } else {
                         c(TEXT_SECONDARY)
                     })
@@ -1279,23 +1448,18 @@ impl WorkspaceView {
             .child(
                 div()
                     .id("ws-btn-broad")
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
                     .bg(if self.broad_scores {
-                        c(ACCENT_DIM)
+                        c(ACCENT_TINT)
                     } else {
-                        c(BG_PILL)
+                        c(BG_CARD)
                     })
-                    .border_1()
-                    .border_color(if self.broad_scores {
-                        c(ACCENT)
-                    } else {
-                        c(BORDER)
-                    })
-                    .text_size(px(11.0))
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .text_size(px(12.0))
                     .text_color(if self.broad_scores {
-                        c(ACCENT)
+                        c(ACCENT_TEXT)
                     } else {
                         c(TEXT_SECONDARY)
                     })
@@ -1322,13 +1486,12 @@ impl WorkspaceView {
             .child(
                 div()
                     .id("ws-btn-mode")
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
-                    .bg(c(BG_PILL))
-                    .border_1()
-                    .border_color(c(BORDER_STRONG))
-                    .text_size(px(11.0))
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(c(BG_ELEVATED))
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(c(TEXT_PRIMARY))
                     .cursor_pointer()
@@ -1337,163 +1500,91 @@ impl WorkspaceView {
                         this.semantic_key = None;
                         this.trigger_local_search(cx);
                     }))
-                    .child(mode_label(self.mode)),
+                    .child(match self.mode {
+                        SearchMode::Hybrid => "Hybrid",
+                        SearchMode::Vector => "Vector",
+                        SearchMode::Keyword => "Keyword",
+                    }),
             );
 
-        filter_bar = filter_bar.child(kind_pills).child(controls);
-
-        let mut search_bar = div()
+        let search_header = div()
             .w_full()
-            .h(px(48.0))
-            .px(px(16.0))
-            .bg(c(BG_CANVAS))
+            .px(px(20.0))
+            .pt(px(4.0))
+            .pb(px(12.0))
             .flex()
-            .flex_row()
-            .items_center()
+            .flex_col()
             .gap(px(10.0))
+            .child(input_well)
             .child(
                 div()
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(ACCENT))
-                    .child("›"),
-            )
-            .child(self.query.render_inline(
-                "Search files, lyrics, quotes, concepts… (Enter for semantic search)",
-                true,
-                14.0,
-            ));
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_x(px(10.0))
+                    .gap_y(px(6.0))
+                    .child(kind_tabs)
+                    .child(controls),
+            );
 
-        if let Some(att) = &self.media {
-            search_bar = search_bar.child(
-                div()
-                    .id("ws-clear-media")
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
-                    .bg(c(ACCENT_DIM))
-                    .border_1()
-                    .border_color(c(ACCENT))
-                    .text_size(px(11.0))
-                    .text_color(c(ACCENT))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.media = None;
-                        this.semantic_key = None;
-                        this.trigger_local_search(cx);
-                    }))
-                    .child(format!("{} ×", att.short_label())),
-            );
-        }
-        if !self.query.is_empty() {
-            search_bar = search_bar.child(
-                div()
-                    .id("ws-clear-query")
-                    .px(px(7.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
-                    .bg(c(BG_ELEVATED))
-                    .border_1()
-                    .border_color(c(BORDER))
-                    .text_size(px(11.0))
-                    .text_color(c(TEXT_MUTED))
-                    .hover(|s| s.bg(c(BG_HOVER)))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.query.clear();
-                        this.media = None;
-                        this.semantic_key = None;
-                        this.trigger_local_search(cx);
-                    }))
-                    .child("×"),
-            );
-        }
-        if self.searching {
-            search_bar = search_bar.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(c(ACCENT))
-                    .child("searching…"),
-            );
-        } else {
-            let btn_lbl = if self.mode == SearchMode::Keyword && self.media.is_none() {
-                "Filter ↵"
-            } else {
-                "Search ↵"
-            };
-            search_bar = search_bar.child(
-                div()
-                    .id("ws-run-search")
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(4.0))
-                    .bg(c(ACCENT_DIM))
-                    .border_1()
-                    .border_color(c(ACCENT))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c(ACCENT))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.trigger_semantic_search(cx);
-                    }))
-                    .child(btn_lbl),
-            );
-        }
-
-        // Results pane
+        // 2. Results list (clean rounded pills, basename-first hierarchy)
         let results_pane: AnyElement = if self.hits.is_empty() {
             let msg = if self.query.is_empty() && self.media.is_none() {
-                "Type to filter offline instantly. Press Enter to run a Gemini semantic search."
+                "Type to filter offline instantly.\nPress Enter for Gemini multimodal semantic search."
             } else if self.searching {
-                "Running semantic search…"
+                "Searching Gemini embedding space…"
             } else if self.mode == SearchMode::Keyword {
                 "No keyword matches."
             } else {
-                "No instant keyword matches. Press Enter for semantic search."
+                "No instant keyword matches.\nPress Enter for Gemini semantic search."
             };
             div()
-                .w(px(390.0))
+                .w(px(360.0))
                 .h_full()
                 .flex_shrink_0()
-                .p(px(18.0))
-                .text_size(px(12.5))
+                .p(px(20.0))
+                .text_size(px(13.0))
                 .text_color(c(TEXT_MUTED))
                 .child(msg)
                 .into_any_element()
         } else {
             let mut list = div()
                 .id("ws-results-scroll")
-                .w(px(390.0))
+                .w(px(360.0))
                 .h_full()
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .py(px(6.0))
+                .p(px(10.0))
+                .gap(px(3.0))
                 .overflow_y_scroll()
                 .track_scroll(&self.results_scroll);
 
             for (idx, hit) in self.hits.iter().enumerate() {
                 let sel = idx == self.selected;
-                let meta = if hit.matching_chunks > 1 {
-                    format!(
-                        "{} · {} · {} chunks",
-                        hit.locator,
-                        score_label(hit),
-                        hit.matching_chunks
-                    )
-                } else {
-                    format!("{} · {}", hit.locator, score_label(hit))
-                };
+                let (name, parent_dir) = split_rel_path(&hit.rel_path);
+                let mut parts = Vec::new();
+                if !parent_dir.is_empty() {
+                    parts.push(parent_dir);
+                }
+                parts.push(hit.locator.clone());
+                parts.push(score_label(hit));
+                if hit.matching_chunks > 1 {
+                    parts.push(format!("{} chunks", hit.matching_chunks));
+                }
+                let meta = parts.join(" · ");
+
                 list = list.child(
                     div()
                         .id(("ws-row", idx))
                         .w_full()
-                        .px(px(14.0))
-                        .py(px(8.0))
-                        .bg(if sel { c(BG_SELECTED) } else { c(BG_CANVAS) })
-                        .border_l_2()
-                        .border_color(if sel { c(ACCENT) } else { c(BG_CANVAS) })
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .rounded(px(8.0))
+                        .bg(if sel { c(BG_SELECTED) } else { c(BG_WINDOW) })
                         .hover(move |s| {
                             if sel {
                                 s.bg(c(BG_SELECTED))
@@ -1504,7 +1595,7 @@ impl WorkspaceView {
                         .cursor_pointer()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(3.0))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let now = Instant::now();
                             let is_double = this.last_row_click.is_some_and(|(prev, at)| {
@@ -1530,28 +1621,32 @@ impl WorkspaceView {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(kind_badge(hit.kind.as_str()))
+                                .child(kind_dot(hit.kind.as_str()))
                                 .child(
                                     div()
                                         .min_w_0()
                                         .flex_1()
                                         .truncate()
-                                        .text_size(px(13.0))
+                                        .text_size(px(13.5))
                                         .font_weight(if sel {
-                                            FontWeight::MEDIUM
+                                            FontWeight::SEMIBOLD
                                         } else {
-                                            FontWeight::NORMAL
+                                            FontWeight::MEDIUM
                                         })
                                         .text_color(c(TEXT_PRIMARY))
-                                        .child(hit.rel_path.clone()),
+                                        .child(name),
                                 ),
                         )
                         .child(
                             div()
-                                .pl(px(44.0))
+                                .pl(px(15.0))
                                 .truncate()
-                                .text_size(px(11.0))
-                                .text_color(c(TEXT_MUTED))
+                                .text_size(px(11.5))
+                                .text_color(if sel {
+                                    c(TEXT_SECONDARY)
+                                } else {
+                                    c(TEXT_MUTED)
+                                })
                                 .child(meta),
                         ),
                 );
@@ -1559,26 +1654,42 @@ impl WorkspaceView {
             list.into_any_element()
         };
 
-        // Preview pane
+        // 3. Spacious live preview pane
         let preview_pane: AnyElement = match self.selected_hit() {
             None => div()
                 .flex_1()
                 .h_full()
-                .p(px(22.0))
-                .text_size(px(12.5))
-                .text_color(c(TEXT_MUTED))
-                .child("Select a result to preview its content or thumbnail.")
+                .p(px(28.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(14.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(TEXT_SECONDARY))
+                        .child("Live Preview"),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(c(TEXT_MUTED))
+                        .child(
+                            "Select a search result to inspect code, highlighted excerpts, PDF pages, images, or video frames.",
+                        ),
+                )
                 .into_any_element(),
             Some(hit) => {
+                let (name, _) = split_rel_path(&hit.rel_path);
                 let mut pane = div()
                     .id("ws-preview-scroll")
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .p(px(20.0))
+                    .p(px(22.0))
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
+                    .gap(px(14.0))
                     .overflow_y_scroll();
 
                 pane = pane
@@ -1589,28 +1700,30 @@ impl WorkspaceView {
                             .gap(px(4.0))
                             .child(
                                 div()
-                                    .text_size(px(15.0))
+                                    .text_size(px(17.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c(TEXT_PRIMARY))
-                                    .child(hit.rel_path.clone()),
+                                    .child(name),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(12.0))
                                     .text_color(c(TEXT_MUTED))
+                                    .truncate()
                                     .child(hit.path.clone()),
                             )
                             .child(
                                 div()
-                                    .pt(px(2.0))
+                                    .pt(px(6.0))
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(10.0))
                                     .child(kind_badge(hit.kind.as_str()))
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
+                                            .text_size(px(12.5))
                                             .text_color(c(TEXT_SECONDARY))
                                             .child(match &self.preview_file_size {
                                                 Some(sz) => format!(
@@ -1636,14 +1749,14 @@ impl WorkspaceView {
                             .child(
                                 div()
                                     .id("ws-open-file")
-                                    .px(px(12.0))
-                                    .py(px(5.0))
-                                    .rounded(px(4.0))
-                                    .bg(c(ACCENT_DIM))
-                                    .border_1()
-                                    .border_color(c(ACCENT))
-                                    .text_size(px(12.0))
-                                    .text_color(c(ACCENT))
+                                    .px(px(14.0))
+                                    .py(px(6.0))
+                                    .rounded(px(7.0))
+                                    .bg(c(ACCENT))
+                                    .hover(|s| s.bg(c(ACCENT_HOVER)))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(TEXT_PRIMARY))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(h) = this.selected_hit() {
@@ -1659,14 +1772,12 @@ impl WorkspaceView {
                             .child(
                                 div()
                                     .id("ws-open-folder")
-                                    .px(px(12.0))
-                                    .py(px(5.0))
-                                    .rounded(px(4.0))
-                                    .bg(c(BG_ELEVATED))
-                                    .border_1()
-                                    .border_color(c(BORDER_STRONG))
+                                    .px(px(13.0))
+                                    .py(px(6.0))
+                                    .rounded(px(7.0))
+                                    .bg(c(BG_CARD))
                                     .hover(|s| s.bg(c(BG_HOVER)))
-                                    .text_size(px(12.0))
+                                    .text_size(px(12.5))
                                     .text_color(c(TEXT_SECONDARY))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1683,14 +1794,12 @@ impl WorkspaceView {
                             .child(
                                 div()
                                     .id("ws-copy-path")
-                                    .px(px(12.0))
-                                    .py(px(5.0))
-                                    .rounded(px(4.0))
-                                    .bg(c(BG_ELEVATED))
-                                    .border_1()
-                                    .border_color(c(BORDER_STRONG))
+                                    .px(px(13.0))
+                                    .py(px(6.0))
+                                    .rounded(px(7.0))
+                                    .bg(c(BG_CARD))
                                     .hover(|s| s.bg(c(BG_HOVER)))
-                                    .text_size(px(12.0))
+                                    .text_size(px(12.5))
                                     .text_color(c(TEXT_SECONDARY))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1698,22 +1807,22 @@ impl WorkspaceView {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 h.path.clone(),
                                             ));
-                                            this.set_banner("Copied path", false);
+                                            this.set_banner("Copied full path", false);
                                             cx.notify();
                                         }
                                     }))
                                     .child("Copy Path"),
                             ),
-                    )
-                    .child(hairline_h());
+                    );
 
                 if let Some(thumb) = &self.thumb_path {
                     pane = pane.child(
                         div()
                             .w_full()
                             .h(px(300.0))
-                            .rounded(px(4.0))
-                            .bg(c(BG_SURFACE))
+                            .p(px(10.0))
+                            .rounded(px(10.0))
+                            .bg(c(BG_INPUT))
                             .border_1()
                             .border_color(c(BORDER))
                             .flex()
@@ -1724,7 +1833,7 @@ impl WorkspaceView {
                                 img(thumb.clone())
                                     .object_fit(ObjectFit::Contain)
                                     .max_w_full()
-                                    .max_h(px(292.0)),
+                                    .max_h(px(280.0)),
                             ),
                     );
                 }
@@ -1732,6 +1841,13 @@ impl WorkspaceView {
                 if !self.preview_text.trim().is_empty() {
                     pane = pane.child(
                         div()
+                            .w_full()
+                            .p(px(16.0))
+                            .rounded(px(10.0))
+                            .bg(c(BG_INPUT))
+                            .border_1()
+                            .border_color(c(BORDER))
+                            .font_family(FONT_MONO)
                             .text_size(px(12.5))
                             .text_color(c(TEXT_SECONDARY))
                             .child(self.preview_text.clone()),
@@ -1746,9 +1862,7 @@ impl WorkspaceView {
             .size_full()
             .flex()
             .flex_col()
-            .child(search_bar)
-            .child(hairline_h())
-            .child(filter_bar)
+            .child(search_header)
             .child(hairline_h())
             .child(
                 div()
@@ -1765,16 +1879,17 @@ impl WorkspaceView {
     }
 
     fn render_folders_tab(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut page = div()
-            .id("ws-folders-scroll")
-            .size_full()
-            .p(px(24.0))
+        let mut inner = div()
+            .w_full()
+            .max_w(px(860.0))
+            .flex_shrink_0()
+            .pb(px(16.0))
             .flex()
             .flex_col()
-            .gap(px(20.0))
-            .overflow_y_scroll();
+            .gap(px(22.0));
 
-        page = page.child(
+        // Top actions row
+        inner = inner.child(
             div()
                 .flex()
                 .flex_row()
@@ -1784,19 +1899,19 @@ impl WorkspaceView {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(3.0))
                         .child(
                             div()
-                                .text_size(px(16.0))
+                                .text_size(px(20.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(c(TEXT_PRIMARY))
                                 .child("Folders & Index"),
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(13.0))
                                 .text_color(c(TEXT_MUTED))
-                                .child("Managed watch roots and indexed files by modality."),
+                                .child("Watched folders, indexing completion ETA, and indexed files."),
                         ),
                 )
                 .child(
@@ -1807,14 +1922,14 @@ impl WorkspaceView {
                         .child(
                             div()
                                 .id("btn-add-folder")
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(4.0))
-                                .bg(c(ACCENT_DIM))
-                                .border_1()
-                                .border_color(c(ACCENT))
-                                .text_size(px(12.0))
-                                .text_color(c(ACCENT))
+                                .px(px(14.0))
+                                .py(px(7.0))
+                                .rounded(px(8.0))
+                                .bg(c(ACCENT))
+                                .hover(|s| s.bg(c(ACCENT_HOVER)))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(TEXT_PRIMARY))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.pick_watch_folder(cx);
@@ -1824,30 +1939,33 @@ impl WorkspaceView {
                         .child(
                             div()
                                 .id("btn-rescan")
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(4.0))
-                                .bg(c(BG_ELEVATED))
-                                .border_1()
-                                .border_color(c(BORDER_STRONG))
-                                .text_size(px(12.0))
+                                .px(px(14.0))
+                                .py(px(7.0))
+                                .rounded(px(8.0))
+                                .bg(c(BG_CARD))
+                                .hover(|s| s.bg(c(BG_HOVER)))
+                                .text_size(px(13.0))
                                 .text_color(c(TEXT_SECONDARY))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.trigger_daemon_rescan(cx);
                                 }))
-                                .child("Rescan Now"),
+                                .child("Rescan"),
                         ),
                 ),
         );
 
         let Some(snap) = &self.snapshot else {
-            return page
-                .child(div().text_color(c(TEXT_MUTED)).child("Loading index…"))
+            return div()
+                .id("ws-folders-scroll")
+                .size_full()
+                .p(px(28.0))
+                .overflow_y_scroll()
+                .child(inner.child(div().text_color(c(TEXT_MUTED)).child("Loading index…")))
                 .into_any_element();
         };
 
-        // Overall watched-folders indexing progress & full-completion ETA card
+        // Overall progress & ETA card
         if !snap.daemon.watch_roots.is_empty() {
             let p = &snap.progress;
             let scanning = p.limited_by.is_empty();
@@ -1864,11 +1982,7 @@ impl WorkspaceView {
             } else if done {
                 "Up to date".to_string()
             } else {
-                format!(
-                    "Est. ~{} remaining (at {})",
-                    format_eta_long(p.eta_secs),
-                    p.limited_by
-                )
+                format!("Est. ~{} remaining ({})", format_eta_long(p.eta_secs), p.limited_by)
             };
             let total_chunks = p.completed_chunks.saturating_add(p.remaining_chunks);
             let files_line = if scanning {
@@ -1887,29 +2001,30 @@ impl WorkspaceView {
                     p.completed_chunks, total_chunks, p.remaining_chunks
                 )
             };
-            page = page.child(
+
+            inner = inner.child(
                 div()
                     .w_full()
-                    .p(px(16.0))
-                    .rounded(px(5.0))
-                    .bg(c(BG_SURFACE))
+                    .p(px(18.0))
+                    .rounded(px(12.0))
+                    .bg(c(BG_CARD))
                     .border_1()
                     .border_color(c(BORDER))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(11.0))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .child(section_heading("OVERALL FOLDER INDEXING PROGRESS"))
+                            .child(section_heading("Overall Indexing Progress"))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(c(bar_col))
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(if done { STATUS_OK } else { ACCENT_TEXT }))
                                     .child(eta_text),
                             ),
                     )
@@ -1919,48 +2034,61 @@ impl WorkspaceView {
                             .flex()
                             .flex_row()
                             .justify_between()
-                            .text_size(px(12.0))
-                            .text_color(c(TEXT_SECONDARY))
-                            .child(files_line)
-                            .child(div().text_color(c(TEXT_MUTED)).child(chunks_line)),
+                            .text_size(px(12.5))
+                            .child(div().text_color(c(TEXT_SECONDARY)).child(files_line))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(12.0))
+                                    .text_color(c(TEXT_MUTED))
+                                    .child(chunks_line),
+                            ),
                     ),
             );
         }
 
-        // Watched roots list
-        let mut watch_box = div()
+        // Watched folders boxed list
+        let mut watch_group = div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .child(section_heading("WATCHED FOLDERS"));
+            .gap(px(10.0))
+            .child(section_heading("Watched Folders"));
 
         if snap.daemon.watch_roots.is_empty() {
-            watch_box = watch_box.child(
+            watch_group = watch_group.child(
                 div()
-                    .p(px(14.0))
-                    .rounded(px(5.0))
-                    .bg(c(BG_SURFACE))
+                    .p(px(18.0))
+                    .rounded(px(12.0))
+                    .bg(c(BG_CARD))
                     .border_1()
                     .border_color(c(BORDER))
-                    .text_size(px(12.5))
+                    .text_size(px(13.0))
                     .text_color(c(TEXT_MUTED))
                     .child("No watched folders yet. Click + Add Folder to start background indexing."),
             );
         } else {
+            let mut list_box = div()
+                .w_full()
+                .rounded(px(12.0))
+                .bg(c(BG_CARD))
+                .border_1()
+                .border_color(c(BORDER))
+                .overflow_hidden()
+                .flex()
+                .flex_col();
+
             for (idx, root) in snap.daemon.watch_roots.iter().enumerate() {
+                if idx > 0 {
+                    list_box = list_box.child(hairline_h());
+                }
                 let path_for_remove = root.path.clone();
                 let root_prog = snap.progress.roots.iter().find(|p| p.path == root.path);
-                let mut card = div()
+                let mut row = div()
                     .w_full()
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(5.0))
-                    .bg(c(BG_SURFACE))
-                    .border_1()
-                    .border_color(c(BORDER))
+                    .p(px(16.0))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(9.0))
                     .child(
                         div()
                             .flex()
@@ -1977,35 +2105,35 @@ impl WorkspaceView {
                                     .flex_1()
                                     .child(
                                         div()
-                                            .text_size(px(13.0))
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(c(TEXT_PRIMARY))
                                             .truncate()
                                             .child(root.path.clone()),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_size(px(11.5))
                                             .text_color(c(TEXT_MUTED))
                                             .child(format!(
-                                                "pdf={}p · audio={}s · video={}s · prune={}",
+                                                "PDF {}p · Audio {}s · Video {}s · Prune {}",
                                                 root.pdf_pages,
                                                 root.audio_secs,
                                                 root.video_secs,
-                                                root.prune
+                                                if root.prune { "on" } else { "off" }
                                             )),
                                     ),
                             )
                             .child(
                                 div()
                                     .id(("btn-rm-folder", idx))
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(4.0))
+                                    .px(px(11.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
                                     .bg(c(BG_ELEVATED))
-                                    .border_1()
-                                    .border_color(c(BORDER_STRONG))
-                                    .hover(|s| s.bg(c(BG_HOVER)))
-                                    .text_size(px(11.5))
+                                    .hover(|s| s.bg(c(CLOSE_HOVER)).text_color(c(TEXT_PRIMARY)))
+                                    .text_size(px(12.0))
                                     .text_color(c(TEXT_SECONDARY))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2027,12 +2155,12 @@ impl WorkspaceView {
                             rp.remaining_chunks
                         )
                     };
-                    card = card.child(progress_bar(rp.percent / 100.0, col)).child(
+                    row = row.child(progress_bar(rp.percent / 100.0, col)).child(
                         div()
                             .flex()
                             .flex_row()
                             .justify_between()
-                            .text_size(px(11.0))
+                            .text_size(px(12.0))
                             .child(
                                 div()
                                     .text_color(c(TEXT_SECONDARY))
@@ -2041,16 +2169,21 @@ impl WorkspaceView {
                                         rp.percent, rp.indexed_files, rp.total_files
                                     )),
                             )
-                            .child(div().text_color(c(col)).child(eta_lbl)),
+                            .child(
+                                div()
+                                    .text_color(c(if done { STATUS_OK } else { ACCENT_TEXT }))
+                                    .child(eta_lbl),
+                            ),
                     );
                 }
 
-                watch_box = watch_box.child(card);
+                list_box = list_box.child(row);
             }
+            watch_group = watch_group.child(list_box);
         }
-        page = page.child(watch_box);
+        inner = inner.child(watch_group);
 
-        // Modality breakdown table with proportional bars
+        // Indexed modalities card
         let max_chunks = snap
             .status
             .chunks_by_kind
@@ -2061,10 +2194,11 @@ impl WorkspaceView {
             .max(1) as f32;
         let mut table = div()
             .w_full()
-            .rounded(px(5.0))
-            .bg(c(BG_SURFACE))
+            .rounded(px(12.0))
+            .bg(c(BG_CARD))
             .border_1()
             .border_color(c(BORDER))
+            .overflow_hidden()
             .flex()
             .flex_col();
 
@@ -2084,13 +2218,13 @@ impl WorkspaceView {
             table = table.child(
                 div()
                     .w_full()
-                    .px(px(14.0))
-                    .py(px(8.0))
+                    .px(px(16.0))
+                    .py(px(10.0))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap(px(16.0))
+                    .gap(px(18.0))
                     .child(
                         div()
                             .w(px(120.0))
@@ -2099,30 +2233,21 @@ impl WorkspaceView {
                             .flex_row()
                             .items_center()
                             .gap(px(10.0))
-                            .child(kind_badge(kind.as_str()))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(if f_cnt > 0 {
-                                        c(TEXT_PRIMARY)
-                                    } else {
-                                        c(TEXT_MUTED)
-                                    })
-                                    .child(kind.as_str()),
-                            ),
+                            .child(kind_badge(kind.as_str())),
                     )
+                    .child(div().flex_1().child(progress_bar(
+                        ratio,
+                        if f_cnt > 0 {
+                            kind_color(kind.as_str())
+                        } else {
+                            BORDER
+                        },
+                    )))
                     .child(
                         div()
-                            .flex_1()
-                            .child(progress_bar(
-                                ratio,
-                                if f_cnt > 0 { ACCENT } else { BORDER },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .w(px(160.0))
+                            .w(px(170.0))
                             .flex_shrink_0()
+                            .font_family(FONT_MONO)
                             .text_size(px(12.0))
                             .text_color(if f_cnt > 0 {
                                 c(TEXT_SECONDARY)
@@ -2134,21 +2259,22 @@ impl WorkspaceView {
             );
         }
 
-        page = page
+        inner = inner
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
-                    .child(section_heading("INDEXED MODALITIES"))
+                    .gap(px(10.0))
+                    .child(section_heading("Indexed Corpus"))
                     .child(table),
             )
             .child(
                 div()
+                    .font_family(FONT_MONO)
                     .text_size(px(11.5))
                     .text_color(c(TEXT_MUTED))
                     .child(format!(
-                        "Database: {} ({}) · Model: {} ({}d) · Pending cache: {} chunks",
+                        "{} ({}) · {} ({}d) · {} pending cache",
                         snap.status.db_path,
                         format_bytes(snap.status.db_size_bytes),
                         snap.status.model,
@@ -2157,16 +2283,34 @@ impl WorkspaceView {
                     )),
             );
 
-        page.into_any_element()
+        div()
+            .id("ws-folders-scroll")
+            .size_full()
+            .p(px(28.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(inner)
+            .into_any_element()
     }
 
     fn render_daemon_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut page = div()
             .size_full()
-            .p(px(24.0))
+            .p(px(28.0))
             .flex()
             .flex_col()
-            .gap(px(18.0));
+            .items_center();
+
+        let mut inner = div()
+            .w_full()
+            .max_w(px(900.0))
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(20.0));
 
         let Some(snap) = &self.snapshot else {
             return page
@@ -2181,13 +2325,14 @@ impl WorkspaceView {
             d.state.clone()
         };
 
-        // Header + actions
-        page = page.child(
+        // Header + controls
+        inner = inner.child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(12.0))
                 .child(
                     div()
                         .flex()
@@ -2198,11 +2343,11 @@ impl WorkspaceView {
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(10.0))
                                 .child(status_dot(dot_col))
                                 .child(
                                     div()
-                                        .text_size(px(16.0))
+                                        .text_size(px(19.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(c(TEXT_PRIMARY))
                                         .child(format!("Daemon · {run_label}")),
@@ -2210,7 +2355,7 @@ impl WorkspaceView {
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(12.5))
                                 .text_color(c(TEXT_MUTED))
                                 .child({
                                     let scan_s = d
@@ -2218,7 +2363,7 @@ impl WorkspaceView {
                                         .map(|ts| format!(" · last scan {}", format_relative_age(ts)))
                                         .unwrap_or_default();
                                     format!(
-                                        "Limits: {} RPM · {} TPM · {} RPD · conc {}{scan_s}",
+                                        "{} RPM · {} TPM · {} RPD · conc {}{scan_s}",
                                         d.rpm_limit, d.tpm_limit, d.rpd_limit, d.concurrency
                                     )
                                 }),
@@ -2232,14 +2377,14 @@ impl WorkspaceView {
                         .child(
                             div()
                                 .id("btn-d-start")
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(4.0))
-                                .bg(c(ACCENT_DIM))
-                                .border_1()
-                                .border_color(c(ACCENT))
-                                .text_size(px(12.0))
-                                .text_color(c(ACCENT))
+                                .px(px(14.0))
+                                .py(px(7.0))
+                                .rounded(px(8.0))
+                                .bg(c(ACCENT))
+                                .hover(|s| s.bg(c(ACCENT_HOVER)))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(TEXT_PRIMARY))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.run_daemon_action(DaemonControl::StartOrRestart, cx);
@@ -2249,13 +2394,12 @@ impl WorkspaceView {
                         .child(
                             div()
                                 .id("btn-d-stop")
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(4.0))
-                                .bg(c(BG_ELEVATED))
-                                .border_1()
-                                .border_color(c(BORDER_STRONG))
-                                .text_size(px(12.0))
+                                .px(px(13.0))
+                                .py(px(7.0))
+                                .rounded(px(8.0))
+                                .bg(c(BG_CARD))
+                                .hover(|s| s.bg(c(BG_HOVER)))
+                                .text_size(px(12.5))
                                 .text_color(c(TEXT_SECONDARY))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2266,13 +2410,12 @@ impl WorkspaceView {
                         .child(
                             div()
                                 .id("btn-d-svc")
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(4.0))
-                                .bg(c(BG_ELEVATED))
-                                .border_1()
-                                .border_color(c(BORDER_STRONG))
-                                .text_size(px(12.0))
+                                .px(px(13.0))
+                                .py(px(7.0))
+                                .rounded(px(8.0))
+                                .bg(c(BG_CARD))
+                                .hover(|s| s.bg(c(BG_HOVER)))
+                                .text_size(px(12.5))
                                 .text_color(c(TEXT_SECONDARY))
                                 .cursor_pointer()
                                 .on_click(cx.listener({
@@ -2295,13 +2438,12 @@ impl WorkspaceView {
                         .child(
                             div()
                                 .id("btn-d-refresh")
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(4.0))
-                                .bg(c(BG_ELEVATED))
-                                .border_1()
-                                .border_color(c(BORDER_STRONG))
-                                .text_size(px(12.0))
+                                .px(px(12.0))
+                                .py(px(7.0))
+                                .rounded(px(8.0))
+                                .bg(c(BG_CARD))
+                                .hover(|s| s.bg(c(BG_HOVER)))
+                                .text_size(px(12.5))
                                 .text_color(c(TEXT_SECONDARY))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2313,7 +2455,7 @@ impl WorkspaceView {
                 ),
         );
 
-        // Usage metrics strip
+        // Progress & quota telemetry card
         let rpd_ratio = if d.rpd_limit > 0 {
             d.daily_calls_count as f32 / d.rpd_limit as f32
         } else {
@@ -2321,46 +2463,54 @@ impl WorkspaceView {
         };
         let mut metrics = div()
             .w_full()
-            .p(px(16.0))
-            .rounded(px(5.0))
-            .bg(c(BG_SURFACE))
+            .p(px(18.0))
+            .rounded(px(12.0))
+            .bg(c(BG_CARD))
             .border_1()
             .border_color(c(BORDER))
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(14.0))
             .child(
                 div()
                     .flex()
-                    .flex_row()
-                    .justify_between()
+                    .flex_col()
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .text_color(c(TEXT_PRIMARY))
-                            .child(format!(
-                                "Daily API Calls ({} PT): {} / {}",
-                                d.daily_calls_date, d.daily_calls_count, d.rpd_limit
-                            )),
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .text_size(px(13.0))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child(format!(
+                                        "Daily API Calls ({} PT): {} / {}",
+                                        d.daily_calls_date, d.daily_calls_count, d.rpd_limit
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(12.0))
+                                    .text_color(c(TEXT_MUTED))
+                                    .child(format!(
+                                        "{} tokens · {} pending",
+                                        snap.status.total_tokens, d.pending_cached_chunks
+                                    )),
+                            ),
                     )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(c(TEXT_MUTED))
-                            .child(format!(
-                                "Total tokens: {} · Pending cache: {}",
-                                snap.status.total_tokens, d.pending_cached_chunks
-                            )),
-                    ),
-            )
-            .child(progress_bar(
-                rpd_ratio,
-                if rpd_ratio >= 0.95 {
-                    STATUS_WARN
-                } else {
-                    ACCENT
-                },
-            ));
+                    .child(progress_bar(
+                        rpd_ratio,
+                        if rpd_ratio >= 0.95 {
+                            STATUS_WARN
+                        } else {
+                            ACCENT
+                        },
+                    )),
+            );
 
         if !d.watch_roots.is_empty() && !snap.progress.limited_by.is_empty() {
             let p = &snap.progress;
@@ -2371,29 +2521,38 @@ impl WorkspaceView {
             } else {
                 format!("Est. ~{} ({})", format_eta_long(p.eta_secs), p.limited_by)
             };
-            metrics = metrics
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_between()
-                        .text_size(px(12.0))
-                        .child(
-                            div()
-                                .text_color(c(TEXT_PRIMARY))
-                                .child(format!(
-                                    "All Watched Folders: {:.1}% ({}/{} files · {} chunks left)",
-                                    p.percent, p.indexed_files, p.total_files, p.remaining_chunks
-                                )),
-                        )
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(c(col))
-                                .child(eta_s),
-                        ),
-                )
-                .child(progress_bar(p.percent / 100.0, col));
+            metrics = metrics.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .text_size(px(13.0))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(TEXT_PRIMARY))
+                                    .child(format!(
+                                        "All Watched Folders: {:.1}% ({}/{} files · {} chunks left)",
+                                        p.percent,
+                                        p.indexed_files,
+                                        p.total_files,
+                                        p.remaining_chunks
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(if done { STATUS_OK } else { ACCENT_TEXT }))
+                                    .child(eta_s),
+                            ),
+                    )
+                    .child(progress_bar(p.percent / 100.0, col)),
+            );
         }
 
         if let Some(file) = &d.current_file {
@@ -2402,18 +2561,32 @@ impl WorkspaceView {
                 d.current_file_chunks.unwrap_or(0),
             );
             let file_ratio = if tot > 0 { cur as f32 / tot as f32 } else { 0.0 };
-            metrics = metrics
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_between()
-                        .text_size(px(12.0))
-                        .text_color(c(TEXT_SECONDARY))
-                        .child(format!("Current file: {file}"))
-                        .child(format!("{cur} / {tot} chunks")),
-                )
-                .child(progress_bar(file_ratio, STATUS_OK));
+            metrics = metrics.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .text_size(px(12.5))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .child(format!("Current file: {file}")),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_color(c(STATUS_OK))
+                                    .child(format!("{cur} / {tot} chunks")),
+                            ),
+                    )
+                    .child(progress_bar(file_ratio, STATUS_OK)),
+            );
         }
 
         if let Some(resume_at) = d.resume_at {
@@ -2425,12 +2598,9 @@ impl WorkspaceView {
                 let reason = d.pause_reason.as_deref().unwrap_or("rate limit");
                 metrics = metrics.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(12.5))
                         .text_color(c(STATUS_WARN))
-                        .child(format!(
-                            "Resumes in {} — {reason}",
-                            format_eta(resume_at - now)
-                        )),
+                        .child(format!("Resumes in {} — {reason}", format_eta(resume_at - now))),
                 );
             }
         }
@@ -2438,35 +2608,36 @@ impl WorkspaceView {
         if let Some(err) = d.last_error.as_deref().filter(|e| !e.trim().is_empty()) {
             metrics = metrics.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(12.5))
                     .text_color(c(STATUS_ERR))
                     .child(format!("Last error: {err}")),
             );
         }
 
-        page = page.child(metrics);
+        inner = inner.child(metrics);
 
-        // Log viewer
+        // Recessed monospace log viewer
         let mut logs = div()
             .id("ws-logs-scroll")
             .flex_1()
             .min_h_0()
             .w_full()
-            .p(px(12.0))
-            .rounded(px(5.0))
-            .bg(c(BG_SURFACE))
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .bg(c(BG_INPUT))
             .border_1()
             .border_color(c(BORDER))
+            .font_family(FONT_MONO)
             .overflow_y_scroll()
             .track_scroll(&self.logs_scroll)
             .flex()
             .flex_col()
-            .gap(px(3.0));
+            .gap(px(4.0));
 
         if snap.log_lines.is_empty() {
             logs = logs.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(12.0))
                     .text_color(c(TEXT_MUTED))
                     .child("No daemon logs yet."),
             );
@@ -2487,47 +2658,43 @@ impl WorkspaceView {
                 };
                 logs = logs.child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(11.5))
                         .text_color(c(col))
                         .child(line.clone()),
                 );
             }
         }
 
-        page = page.child(
+        inner = inner.child(
             div()
                 .flex_1()
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(section_heading("RECENT DAEMON LOGS (AUTO-REFRESHES EVERY 3S)"))
+                        .child(section_heading("Recent Daemon Logs (auto-refreshes every 3s)"))
                         .child(
                             div()
                                 .id("btn-d-follow")
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
                                 .bg(if self.logs_follow {
-                                    c(ACCENT_DIM)
+                                    c(ACCENT_TINT)
                                 } else {
-                                    c(BG_ELEVATED)
+                                    c(BG_CARD)
                                 })
-                                .border_1()
-                                .border_color(if self.logs_follow {
-                                    c(ACCENT)
-                                } else {
-                                    c(BORDER_STRONG)
-                                })
-                                .text_size(px(10.5))
+                                .hover(|s| s.bg(c(BG_HOVER)))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(if self.logs_follow {
-                                    c(ACCENT)
+                                    c(ACCENT_TEXT)
                                 } else {
                                     c(TEXT_SECONDARY)
                                 })
@@ -2552,73 +2719,70 @@ impl WorkspaceView {
                 .child(logs),
         );
 
+        page = page.child(inner);
         page.into_any_element()
     }
 
     fn render_settings_tab(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut page = div()
-            .id("ws-settings-scroll")
-            .size_full()
-            .p(px(24.0))
+        let mut inner = div()
+            .w_full()
+            .max_w(px(780.0))
+            .flex_shrink_0()
+            .pb(px(16.0))
             .flex()
             .flex_col()
-            .gap(px(22.0))
-            .overflow_y_scroll();
+            .gap(px(22.0));
 
-        let (key_status, tools_str) = match &self.snapshot {
+        let (key_status, tools) = match &self.snapshot {
             Some(s) => {
                 let k = match &s.status.api_key_masked {
                     Some(m) => format!("{m} ({})", key_source_label(s.status.api_key_source)),
                     None => "Not configured".into(),
                 };
-                let t = if s.status.detected_tools.is_empty() {
-                    "none".into()
-                } else {
-                    s.status.detected_tools.join(", ")
-                };
-                (k, t)
+                (k, s.status.detected_tools.clone())
             }
-            None => ("Unknown".into(), "none".into()),
+            None => ("Unknown".into(), Vec::new()),
         };
 
-        page = page.child(
+        inner = inner.child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(3.0))
                 .child(
                     div()
-                        .text_size(px(16.0))
+                        .text_size(px(20.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c(TEXT_PRIMARY))
-                        .child("Settings & Credentials"),
+                        .child("Settings"),
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(13.0))
                         .text_color(c(TEXT_MUTED))
-                        .child("Click any field to edit, Tab to move between fields, Enter to save."),
+                        .child("Click any field or press Tab to edit, Enter to save."),
                 ),
         );
 
-        // API Key section
-        page = page.child(
+        // API Key preference card
+        inner = inner.child(
             div()
                 .w_full()
-                .p(px(16.0))
-                .rounded(px(5.0))
-                .bg(c(BG_SURFACE))
+                .p(px(20.0))
+                .rounded(px(12.0))
+                .bg(c(BG_CARD))
                 .border_1()
                 .border_color(c(BORDER))
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
-                .child(section_heading("GEMINI API KEY"))
+                .gap(px(12.0))
+                .child(section_heading("Gemini API Key"))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .font_family(FONT_MONO)
+                        .text_size(px(12.5))
                         .text_color(c(TEXT_SECONDARY))
-                        .child(format!("Active key: {key_status}")),
+                        .child(format!("Active: {key_status}")),
                 )
                 .child(
                     div()
@@ -2642,14 +2806,12 @@ impl WorkspaceView {
                         .child(
                             div()
                                 .id("btn-reveal-key")
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(4.0))
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .rounded(px(8.0))
                                 .bg(c(BG_ELEVATED))
-                                .border_1()
-                                .border_color(c(BORDER_STRONG))
                                 .hover(|s| s.bg(c(BG_HOVER)))
-                                .text_size(px(12.0))
+                                .text_size(px(12.5))
                                 .text_color(c(TEXT_SECONDARY))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2665,14 +2827,14 @@ impl WorkspaceView {
                         .child(
                             div()
                                 .id("btn-save-key")
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(4.0))
-                                .bg(c(ACCENT_DIM))
-                                .border_1()
-                                .border_color(c(ACCENT))
-                                .text_size(px(12.0))
-                                .text_color(c(ACCENT))
+                                .px(px(14.0))
+                                .py(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(c(ACCENT))
+                                .hover(|s| s.bg(c(ACCENT_HOVER)))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(TEXT_PRIMARY))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.save_key_action(cx);
@@ -2683,12 +2845,11 @@ impl WorkspaceView {
                             div()
                                 .id("btn-clear-key")
                                 .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(4.0))
+                                .py(px(8.0))
+                                .rounded(px(8.0))
                                 .bg(c(BG_ELEVATED))
-                                .border_1()
-                                .border_color(c(BORDER_STRONG))
-                                .text_size(px(12.0))
+                                .hover(|s| s.bg(c(CLOSE_HOVER)).text_color(c(TEXT_PRIMARY)))
+                                .text_size(px(12.5))
                                 .text_color(c(TEXT_SECONDARY))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2699,7 +2860,8 @@ impl WorkspaceView {
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.5))
                         .text_color(c(TEXT_MUTED))
                         .child(format!(
                             "Stored locally with 0600 permissions at {}",
@@ -2708,7 +2870,7 @@ impl WorkspaceView {
                 ),
         );
 
-        // Rate limits & pacing
+        // Rate limiting & pacing preference card
         let labeled_field = |id: &'static str,
                              label: &'static str,
                              buf: &TextBuffer,
@@ -2718,10 +2880,10 @@ impl WorkspaceView {
                 .flex_1()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(6.0))
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(12.0))
                         .text_color(c(TEXT_SECONDARY))
                         .child(label),
                 )
@@ -2736,24 +2898,24 @@ impl WorkspaceView {
                 )
         };
 
-        page = page.child(
+        inner = inner.child(
             div()
                 .w_full()
-                .p(px(16.0))
-                .rounded(px(5.0))
-                .bg(c(BG_SURFACE))
+                .p(px(20.0))
+                .rounded(px(12.0))
+                .bg(c(BG_CARD))
                 .border_1()
                 .border_color(c(BORDER))
                 .flex()
                 .flex_col()
-                .gap(px(12.0))
+                .gap(px(14.0))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(section_heading("RATE LIMITING & DAEMON PACING (0 = UNLIMITED)"))
+                        .child(section_heading("Rate Limiting & Daemon Pacing (0 = Unlimited)"))
                         .child(
                             div()
                                 .flex()
@@ -2762,14 +2924,12 @@ impl WorkspaceView {
                                 .child(
                                     div()
                                         .id("btn-preset-free")
-                                        .px(px(9.0))
-                                        .py(px(3.0))
-                                        .rounded(px(4.0))
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
                                         .bg(c(BG_ELEVATED))
-                                        .border_1()
-                                        .border_color(c(BORDER_STRONG))
                                         .hover(|s| s.bg(c(BG_HOVER)))
-                                        .text_size(px(11.0))
+                                        .text_size(px(11.5))
                                         .text_color(c(TEXT_SECONDARY))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2788,14 +2948,12 @@ impl WorkspaceView {
                                 .child(
                                     div()
                                         .id("btn-preset-unlim")
-                                        .px(px(9.0))
-                                        .py(px(3.0))
-                                        .rounded(px(4.0))
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
                                         .bg(c(BG_ELEVATED))
-                                        .border_1()
-                                        .border_color(c(BORDER_STRONG))
                                         .hover(|s| s.bg(c(BG_HOVER)))
-                                        .text_size(px(11.0))
+                                        .text_size(px(11.5))
                                         .text_color(c(TEXT_SECONDARY))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2817,7 +2975,7 @@ impl WorkspaceView {
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(12.0))
+                        .gap(px(14.0))
                         .child(labeled_field(
                             "field-rpm",
                             "RPM Limit",
@@ -2844,7 +3002,7 @@ impl WorkspaceView {
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(12.0))
+                        .gap(px(14.0))
                         .child(labeled_field(
                             "field-int",
                             "Rescan Interval (secs)",
@@ -2868,14 +3026,14 @@ impl WorkspaceView {
                         .child(
                             div()
                                 .id("btn-save-pacing")
-                                .px(px(14.0))
-                                .py(px(6.0))
-                                .rounded(px(4.0))
-                                .bg(c(ACCENT_DIM))
-                                .border_1()
-                                .border_color(c(ACCENT))
-                                .text_size(px(12.0))
-                                .text_color(c(ACCENT))
+                                .px(px(16.0))
+                                .py(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(c(ACCENT))
+                                .hover(|s| s.bg(c(ACCENT_HOVER)))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(TEXT_PRIMARY))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.save_pacing_action(cx);
@@ -2885,47 +3043,85 @@ impl WorkspaceView {
                 ),
         );
 
-        // Environment info
-        page = page.child(
+        // Environment & tools card
+        let mut tool_row = div().flex().flex_row().items_center().gap(px(8.0));
+        for known in ["ffmpeg", "ffprobe", "soffice", "magick", "heif-convert"] {
+            let present = tools.iter().any(|t| t == known);
+            tool_row = tool_row.child(
+                div()
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(c(BG_INPUT))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(status_dot(if present { STATUS_OK } else { TEXT_MUTED }))
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(11.5))
+                            .text_color(if present {
+                                c(TEXT_SECONDARY)
+                            } else {
+                                c(TEXT_MUTED)
+                            })
+                            .child(known),
+                    ),
+            );
+        }
+
+        inner = inner.child(
             div()
                 .w_full()
-                .p(px(16.0))
-                .rounded(px(5.0))
-                .bg(c(BG_SURFACE))
+                .p(px(20.0))
+                .rounded(px(12.0))
+                .bg(c(BG_CARD))
                 .border_1()
                 .border_color(c(BORDER))
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
-                .child(section_heading("ENVIRONMENT & SHORTCUTS"))
+                .gap(px(10.0))
+                .child(section_heading("Environment & Shortcuts"))
+                .child(tool_row)
                 .child(
                     div()
+                        .font_family(FONT_MONO)
                         .text_size(px(12.0))
                         .text_color(c(TEXT_SECONDARY))
-                        .child(format!("Detected external tools: {tools_str}")),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(c(TEXT_SECONDARY))
-                        .child(format!("Index database: {}", self.db_path.display())),
+                        .child(format!("Database: {}", self.db_path.display())),
                 )
                 .child(
                     div()
                         .text_size(px(12.0))
                         .text_color(c(TEXT_MUTED))
-                        .child("Quick Launcher shortcut: Alt+Space (gemseek-gui --launcher) · Fullscreen: F11"),
+                        .child("Quick Launcher: Alt+Space (gemseek-gui --launcher) · Fullscreen: F11"),
                 ),
         );
 
-        page.into_any_element()
+        div()
+            .id("ws-settings-scroll")
+            .size_full()
+            .p(px(28.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(inner)
+            .into_any_element()
     }
 
     fn render_footer(&self) -> AnyElement {
         let banner_el: AnyElement = match &self.banner {
             Some((msg, is_err)) => div()
-                .text_size(px(11.5))
-                .text_color(if *is_err { c(STATUS_WARN) } else { c(ACCENT) })
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if *is_err {
+                    c(STATUS_WARN)
+                } else {
+                    c(ACCENT_TEXT)
+                })
                 .child(msg.clone())
                 .into_any_element(),
             None => div().into_any_element(),
@@ -2933,9 +3129,9 @@ impl WorkspaceView {
 
         div()
             .w_full()
-            .h(px(30.0))
-            .px(px(14.0))
-            .bg(c(BG_SURFACE))
+            .h(px(34.0))
+            .px(px(18.0))
+            .bg(c(BG_SIDEBAR))
             .flex()
             .flex_row()
             .items_center()
@@ -2945,7 +3141,7 @@ impl WorkspaceView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(12.0))
+                    .gap(px(14.0))
                     .child(key_hint("^1–4", "Switch View"))
                     .child(key_hint("↵", "Search / Open"))
                     .child(key_hint("^F", "Attach Media"))
@@ -2957,7 +3153,8 @@ impl WorkspaceView {
 }
 
 impl Render for WorkspaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_full = window.is_fullscreen();
         let content = match self.tab {
             AppTab::Search => self.render_search_tab(cx),
             AppTab::Folders => self.render_folders_tab(cx),
@@ -2965,53 +3162,61 @@ impl Render for WorkspaceView {
             AppTab::Settings => self.render_settings_tab(cx),
         };
 
-        div()
+        let mut root = div()
             .id("workspace-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
-            .bg(c(BG_CANVAS))
-            .border_1()
-            .border_color(c(BORDER))
+            .font_family(FONT_UI)
+            .bg(c(BG_WINDOW))
             .overflow_hidden()
             .flex()
-            .flex_col()
-            .child(self.render_titlebar(cx))
-            .child(hairline_h())
+            .flex_row();
+
+        if !is_full {
+            root = root
+                .border_1()
+                .border_color(c(BORDER_STRONG))
+                .rounded(px(12.0));
+        }
+
+        root.child(self.render_sidebar(cx))
+            .child(hairline_v())
             .child(
                 div()
                     .flex_1()
-                    .min_h_0()
-                    .w_full()
+                    .min_w_0()
+                    .h_full()
                     .flex()
-                    .flex_row()
-                    .child(self.render_sidebar(cx))
-                    .child(hairline_v())
-                    .child(div().flex_1().min_w_0().h_full().child(content)),
+                    .flex_col()
+                    .child(self.render_headerbar(cx))
+                    .child(div().flex_1().min_h_0().w_full().child(content))
+                    .child(hairline_h())
+                    .child(self.render_footer()),
             )
-            .child(hairline_h())
-            .child(self.render_footer())
     }
 }
 
-fn win_btn(
+fn adw_win_btn(
     id: &'static str,
     label: &'static str,
+    is_close: bool,
     action: impl Fn(&mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
+    let hover_bg = if is_close { CLOSE_HOVER } else { BG_HOVER };
     div()
         .id(id)
-        .w(px(24.0))
-        .h(px(22.0))
-        .rounded(px(3.0))
+        .w(px(28.0))
+        .h(px(28.0))
+        .rounded_full()
         .bg(c(BG_ELEVATED))
-        .border_1()
-        .border_color(c(BORDER))
-        .hover(|s| s.bg(c(BG_HOVER)))
+        .hover(move |s| s.bg(c(hover_bg)).text_color(c(TEXT_PRIMARY)))
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(11.5))
+        .flex_shrink_0()
+        .text_size(px(13.0))
+        .line_height(gpui::relative(1.0))
         .text_color(c(TEXT_SECONDARY))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

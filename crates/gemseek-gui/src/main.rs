@@ -63,7 +63,7 @@ fn main() {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             if launcher_mode {
-                let bounds = Bounds::centered(None, size(px(780.0), px(500.0)), cx);
+                let bounds = Bounds::centered(None, size(px(820.0), px(540.0)), cx);
                 let opts = WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
@@ -96,10 +96,10 @@ fn main() {
                 })
                 .detach();
             } else {
-                let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
+                let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
                 let opts = WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(860.0), px(540.0))),
+                    window_min_size: Some(size(px(900.0), px(580.0))),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Gemseek".into()),
                         appears_transparent: true,

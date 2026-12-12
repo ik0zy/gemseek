@@ -112,8 +112,7 @@ pub async fn run_search(
 
     if opts.mode == SearchMode::Keyword && has_media {
         return Err(GemseekError::InvalidConfig(
-            "`--image`, `--audio`, and `--video` cannot be used with `--mode keyword`."
-                .to_string(),
+            "`--image`, `--audio`, and `--video` cannot be used with `--mode keyword`.".to_string(),
         ));
     }
 
@@ -181,7 +180,13 @@ pub fn search_with_vector(
         };
 
     let mut merged: HashMap<i64, ScoredCandidate> = HashMap::new();
-    let merge_key = |row: &ChunkRow| if opts.chunks { row.chunk_id } else { row.file_id };
+    let merge_key = |row: &ChunkRow| {
+        if opts.chunks {
+            row.chunk_id
+        } else {
+            row.file_id
+        }
+    };
 
     match effective_mode {
         SearchMode::Vector => {
@@ -639,7 +644,10 @@ mod tests {
     #[test]
     fn escapes_fts5_special_characters_safely() {
         let escaped = escape_fts5_query("foo-bar: (baz) \"qux\" AND *").unwrap();
-        assert_eq!(escaped, "\"foo\" OR \"bar\" OR \"baz\" OR \"qux\" OR \"AND\"");
+        assert_eq!(
+            escaped,
+            "\"foo\" OR \"bar\" OR \"baz\" OR \"qux\" OR \"AND\""
+        );
         assert!(escape_fts5_query("--- ::: ***").is_none());
     }
 
@@ -818,13 +826,19 @@ mod tests {
         db.upsert_file_chunks(
             &make_file("real.md", FileKind::Text, "md"),
             "fh_r1",
-            &[(make_chunk("h_r1", "real text match"), vec_with_cos(128, 0.78))],
+            &[(
+                make_chunk("h_r1", "real text match"),
+                vec_with_cos(128, 0.78),
+            )],
         )
         .unwrap();
         db.upsert_file_chunks(
             &make_file("real.pdf", FileKind::Pdf, "pdf"),
             "fh_r2",
-            &[(make_chunk("h_r2", "real pdf match"), vec_with_cos(128, 0.615))],
+            &[(
+                make_chunk("h_r2", "real pdf match"),
+                vec_with_cos(128, 0.615),
+            )],
         )
         .unwrap();
         db.upsert_file_chunks(
@@ -966,8 +980,14 @@ mod tests {
             chunks: false,
             min_score: None,
         };
-        let vec_hits = search_with_vector(&db, Some(&qv), Some("certificate"), SearchMode::Vector, &opts)
-            .unwrap();
+        let vec_hits = search_with_vector(
+            &db,
+            Some(&qv),
+            Some("certificate"),
+            SearchMode::Vector,
+            &opts,
+        )
+        .unwrap();
         let rels: Vec<&str> = vec_hits.iter().map(|h| h.rel_path.as_str()).collect();
         assert!(rels.contains(&"big.csv"));
         assert!(

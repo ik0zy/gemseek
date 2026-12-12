@@ -2,7 +2,12 @@
 name = "gemseek-gui"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/ik0zy/gemseek"
 description = "Lightweight native GPUI desktop app and Raycast-style quick launcher for gemseek"
+keywords = ["gemini", "semantic-search", "gpui", "launcher", "desktop"]
+categories = ["gui", "multimedia"]
 
 [dependencies]
 clap = { version = "4.6", features = ["derive", "env"] }

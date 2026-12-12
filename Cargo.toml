@@ -6,7 +6,13 @@ default-members = ["."]
 name = "gemseek"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/ik0zy/gemseek"
+readme = "README.md"
 description = "Lightweight multimodal local file semantic search powered by the Gemini Embedding API"
+keywords = ["gemini", "embeddings", "semantic-search", "sqlite", "cli"]
+categories = ["command-line-utilities", "multimedia", "text-processing"]
 
 [dependencies]
 base64 = "0.23"

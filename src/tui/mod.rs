@@ -200,8 +200,9 @@ fn spawn_semantic(
             let db = Db::open_existing(&db_path, req_model.as_deref(), req_dim)
                 .map_err(|e| e.to_string())?;
             let (maybe_key, _) = resolve_api_key(flag_api_key.as_deref(), &config_path);
-            let api_key = maybe_key
-                .ok_or_else(|| "No Gemini API key configured. Open Settings (Alt+4) to add one.".to_string())?;
+            let api_key = maybe_key.ok_or_else(|| {
+                "No Gemini API key configured. Open Settings (Alt+4) to add one.".to_string()
+            })?;
             let client = GeminiClient::new(api_key, db.model().to_string(), db.dimensions())
                 .map_err(|e| e.to_string())?;
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -527,7 +528,9 @@ pub fn run_tui(
                 }
                 TuiAction::SaveApiKey(raw_key) => {
                     let cfg_p = config_path.to_path_buf();
-                    spawn_bg_op(tx.clone(), true, true, move || save_api_key(&cfg_p, &raw_key));
+                    spawn_bg_op(tx.clone(), true, true, move || {
+                        save_api_key(&cfg_p, &raw_key)
+                    });
                 }
                 TuiAction::ClearApiKey => {
                     let cfg_p = config_path.to_path_buf();
@@ -725,7 +728,12 @@ mod tests {
         assert_eq!(state.tab, AppTab::Daemon);
 
         // 2. Render Daemon, Folders, Settings, Help modal, and PathPicker modal cleanly
-        for tab in [AppTab::Daemon, AppTab::Folders, AppTab::Settings, AppTab::Search] {
+        for tab in [
+            AppTab::Daemon,
+            AppTab::Folders,
+            AppTab::Settings,
+            AppTab::Search,
+        ] {
             state.tab = tab;
             terminal
                 .draw(|f| draw(f, &mut state, &mut hitmap, &ctx))
@@ -792,8 +800,18 @@ mod tests {
         terminal
             .draw(|f| draw(f, &mut state, &mut hitmap, &ctx))
             .unwrap();
-        assert!(hitmap.clickables.iter().any(|(_, t)| *t == ClickTarget::KindPill(Some(FileKind::Video))));
-        assert!(hitmap.clickables.iter().any(|(_, t)| *t == ClickTarget::PreviewToggleExpand));
+        assert!(
+            hitmap
+                .clickables
+                .iter()
+                .any(|(_, t)| *t == ClickTarget::KindPill(Some(FileKind::Video)))
+        );
+        assert!(
+            hitmap
+                .clickables
+                .iter()
+                .any(|(_, t)| *t == ClickTarget::PreviewToggleExpand)
+        );
 
         // 2. Narrow Folders: all 7 modalities rendered cleanly
         state.tab = AppTab::Folders;
@@ -814,7 +832,13 @@ mod tests {
         assert!(s_txt.contains("GEMINI API KEY"));
         assert!(s_txt.contains("DAEMON PACING"));
         assert!(s_txt.contains("ENVIRONMENT & TOOLS"));
-        assert!(hitmap.clickables.iter().any(|(_, t)| *t == ClickTarget::SettingsSavePacing));
-        assert!(hitmap.clickables.iter().any(|(_, t)| *t == ClickTarget::SettingsField(crate::tui::state::SettingsField::Concurrency)));
+        assert!(
+            hitmap
+                .clickables
+                .iter()
+                .any(|(_, t)| *t == ClickTarget::SettingsSavePacing)
+        );
+        assert!(hitmap.clickables.iter().any(|(_, t)| *t
+            == ClickTarget::SettingsField(crate::tui::state::SettingsField::Concurrency)));
     }
 }

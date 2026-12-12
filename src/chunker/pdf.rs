@@ -179,8 +179,7 @@ mod tests {
                     Operation::new("ET", vec![]),
                 ],
             };
-            let content_id =
-                doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+            let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
             let page_id = doc.add_object(dictionary! {
                 "Type" => "Page",
                 "Parent" => pages_id,
@@ -239,8 +238,9 @@ mod tests {
             assert_eq!(reloaded.get_pages().len(), 1);
         }
 
-        let ChunkOutcome::Chunks { chunks: chunks2, .. } =
-            chunk_pdf(&pdf_bytes, "gemini-embedding-2", 768, 2)
+        let ChunkOutcome::Chunks {
+            chunks: chunks2, ..
+        } = chunk_pdf(&pdf_bytes, "gemini-embedding-2", 768, 2)
         else {
             panic!("expected 2-page chunks");
         };

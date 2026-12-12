@@ -142,7 +142,12 @@ impl Db {
         requested_dim: Option<usize>,
     ) -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        Self::init_with_conn(conn, PathBuf::from(":memory:"), requested_model, requested_dim)
+        Self::init_with_conn(
+            conn,
+            PathBuf::from(":memory:"),
+            requested_model,
+            requested_dim,
+        )
     }
 
     fn init_with_conn(
@@ -332,12 +337,7 @@ impl Db {
     }
 
     /// Saves a single completed chunk embedding so partial progress survives rate limits or restarts.
-    pub fn save_pending_embedding(
-        &self,
-        chunk_hash: &str,
-        vec: &[f32],
-        tokens: u64,
-    ) -> Result<()> {
+    pub fn save_pending_embedding(&self, chunk_hash: &str, vec: &[f32], tokens: u64) -> Result<()> {
         let blob = f32_slice_to_blob(vec);
         self.conn.execute(
             "INSERT OR REPLACE INTO pending_embeddings(chunk_hash, embedding, tokens, created_at)
@@ -374,11 +374,9 @@ impl Db {
     }
 
     pub fn pending_embedding_count(&self) -> Result<usize> {
-        let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM pending_embeddings",
-            [],
-            |r| r.get(0),
-        )?;
+        let count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM pending_embeddings", [], |r| r.get(0))?;
         Ok(count.max(0) as usize)
     }
 
@@ -446,12 +444,10 @@ impl Db {
                  (file_id, chunk_index, chunk_hash, locator, line_start, line_end, page_start, page_end, time_start_secs, time_end_secs, content, embedding)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )?;
-            let mut insert_fts = tx.prepare(
-                "INSERT INTO chunks_fts(rowid, rel_path, content) VALUES (?1, ?2, ?3)",
-            )?;
-            let mut del_pending = tx.prepare(
-                "DELETE FROM pending_embeddings WHERE chunk_hash = ?1",
-            )?;
+            let mut insert_fts =
+                tx.prepare("INSERT INTO chunks_fts(rowid, rel_path, content) VALUES (?1, ?2, ?3)")?;
+            let mut del_pending =
+                tx.prepare("DELETE FROM pending_embeddings WHERE chunk_hash = ?1")?;
 
             for (draft, vec) in chunks {
                 let blob = f32_slice_to_blob(vec);
@@ -817,7 +813,9 @@ impl Db {
         let daily_calls_count = self.get_daily_calls(&pt_today)?;
         let watched_roots: usize = self
             .conn
-            .query_row("SELECT COUNT(*) FROM watch_roots", [], |r| r.get::<_, i64>(0))?
+            .query_row("SELECT COUNT(*) FROM watch_roots", [], |r| {
+                r.get::<_, i64>(0)
+            })?
             .max(0) as usize;
 
         Ok(StatusReport {
@@ -983,18 +981,19 @@ fn ensure_column(conn: &Connection, table: &str, col: &str, col_def: &str) -> Re
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if !existing.iter().any(|c| c == col) {
-        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}"), [])?;
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}"),
+            [],
+        )?;
     }
     Ok(())
 }
 
 fn read_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
     let val = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = ?1",
-            params![key],
-            |r| r.get(0),
-        )
+        .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+            r.get(0)
+        })
         .optional()?;
     Ok(val)
 }
@@ -1178,7 +1177,11 @@ mod tests {
         let st = db.get_all_daemon_state().unwrap();
         assert_eq!(st.get("state").map(String::as_str), Some("idle"));
 
-        assert_eq!(db.remove_watch_roots(&[dir.path().to_path_buf()], false).unwrap(), 1);
+        assert_eq!(
+            db.remove_watch_roots(&[dir.path().to_path_buf()], false)
+                .unwrap(),
+            1
+        );
         assert!(db.list_watch_roots().unwrap().is_empty());
     }
 

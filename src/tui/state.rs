@@ -393,9 +393,13 @@ impl TuiState {
 
     /// Recomputes live text preview when selected result or highlight query changes.
     pub fn refresh_text_preview(&mut self) {
-        let want = self
-            .selected_hit()
-            .map(|h| (h.path.clone(), h.line_start, self.query.as_str().to_string()));
+        let want = self.selected_hit().map(|h| {
+            (
+                h.path.clone(),
+                h.line_start,
+                self.query.as_str().to_string(),
+            )
+        });
         if want == self.preview_for {
             return;
         }
@@ -418,7 +422,10 @@ impl TuiState {
 
     /// Returns a visual cache key to request asynchronously if the selected hit supports visual
     /// preview and is not yet cached or already loading.
-    pub fn needed_visual_request(&self, visual_size: Option<(u16, u16)>) -> Option<(VisualCacheKey, SearchHit)> {
+    pub fn needed_visual_request(
+        &self,
+        visual_size: Option<(u16, u16)>,
+    ) -> Option<(VisualCacheKey, SearchHit)> {
         if self.tab != AppTab::Search {
             return None;
         }
@@ -443,7 +450,10 @@ impl TuiState {
     }
 
     /// Looks up the cached visual preview for the currently selected hit & viewport size.
-    pub fn current_visual_preview(&self, visual_size: Option<(u16, u16)>) -> Option<&VisualPreview> {
+    pub fn current_visual_preview(
+        &self,
+        visual_size: Option<(u16, u16)>,
+    ) -> Option<&VisualPreview> {
         let (cols, rows) = visual_size?;
         let hit = self.selected_hit()?;
         let key = VisualCacheKey {
@@ -520,10 +530,7 @@ impl TuiState {
         let cur = if expanded.is_dir() {
             expanded
         } else {
-            expanded
-                .parent()
-                .map(PathBuf::from)
-                .unwrap_or(expanded)
+            expanded.parent().map(PathBuf::from).unwrap_or(expanded)
         };
         let parent = cur.parent().unwrap_or(&cur);
         let mut s = parent.display().to_string();
@@ -802,7 +809,11 @@ impl TuiState {
             Some(Modal::Help) => {
                 if matches!(
                     key.code,
-                    KeyCode::Esc | KeyCode::F(1) | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
+                    KeyCode::Esc
+                        | KeyCode::F(1)
+                        | KeyCode::Char('?')
+                        | KeyCode::Char('q')
+                        | KeyCode::Enter
                 ) {
                     self.modal = None;
                 }
@@ -1074,10 +1085,7 @@ impl TuiState {
             KeyCode::Char('s') => TuiAction::DaemonAction(DaemonControl::StartOrRestart),
             KeyCode::Char('x') => TuiAction::DaemonAction(DaemonControl::Stop),
             KeyCode::Char('i') => {
-                let installed = self
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.systemd_installed);
+                let installed = self.snapshot.as_ref().is_some_and(|s| s.systemd_installed);
                 TuiAction::DaemonAction(if installed {
                     DaemonControl::UninstallService
                 } else {
@@ -1320,11 +1328,9 @@ impl TuiState {
                     return TuiAction::None;
                 }
                 let now = Instant::now();
-                let is_double = self
-                    .last_row_click
-                    .is_some_and(|(prev_idx, at)| {
-                        prev_idx == idx && at.elapsed() <= Duration::from_millis(DOUBLE_CLICK_MS)
-                    });
+                let is_double = self.last_row_click.is_some_and(|(prev_idx, at)| {
+                    prev_idx == idx && at.elapsed() <= Duration::from_millis(DOUBLE_CLICK_MS)
+                });
                 self.selected = idx;
                 self.last_row_click = Some((idx, now));
                 if is_double {
@@ -1376,10 +1382,7 @@ impl TuiState {
             }
             ClickTarget::DaemonStop => TuiAction::DaemonAction(DaemonControl::Stop),
             ClickTarget::DaemonToggleService => {
-                let installed = self
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.systemd_installed);
+                let installed = self.snapshot.as_ref().is_some_and(|s| s.systemd_installed);
                 TuiAction::DaemonAction(if installed {
                     DaemonControl::UninstallService
                 } else {
@@ -1445,7 +1448,8 @@ impl TuiState {
         {
             if contains(hitmap.modal_list_area, col, row) && !candidates.is_empty() {
                 let max_off = candidates.len().saturating_sub(1);
-                let next = (*candidate_scroll as isize + dir * 2).clamp(0, max_off as isize) as usize;
+                let next =
+                    (*candidate_scroll as isize + dir * 2).clamp(0, max_off as isize) as usize;
                 *candidate_scroll = next;
             }
             return TuiAction::None;
@@ -1581,7 +1585,10 @@ mod tests {
         assert_eq!(s.selected, 1);
 
         // Immediate second click on same row opens file
-        assert_eq!(s.handle_mouse(left_click(5, 6), &hm), TuiAction::OpenSelected);
+        assert_eq!(
+            s.handle_mouse(left_click(5, 6), &hm),
+            TuiAction::OpenSelected
+        );
 
         // Wheel over preview scrolls preview
         let wheel_down = MouseEvent {
@@ -1632,7 +1639,11 @@ mod tests {
         assert!(matches!(
             act,
             TuiAction::SavePacing(PacingUpdate {
-                rate: RateLimitConfig { rpm: 0, tpm: 0, rpd: 0 },
+                rate: RateLimitConfig {
+                    rpm: 0,
+                    tpm: 0,
+                    rpd: 0
+                },
                 ..
             })
         ));

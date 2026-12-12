@@ -1,5 +1,7 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -39,7 +41,7 @@ pub const GEMINI_2_VIDEO_USD_PER_M: f64 = 12.00;
 /// Legacy text-only model rate: $0.15 / 1M tokens.
 pub const GEMINI_001_TEXT_USD_PER_M: f64 = 0.15;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct StoredConfig {
     #[serde(default)]
     api_key: Option<String>,
@@ -159,13 +161,51 @@ pub fn save_stored_api_key(config_path: &Path, api_key: &str) -> Result<()> {
     cfg.api_key = Some(trimmed.to_string());
 
     let serialized = serde_json::to_string_pretty(&cfg)?;
-    fs::write(config_path, format!("{serialized}\n"))?;
+    write_private_file(config_path, format!("{serialized}\n").as_bytes())?;
+
+    Ok(())
+}
+
+static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.json");
+    let tmp_path = parent.join(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts.open(&tmp_path)?;
+    if let Err(err) = file.write_all(contents).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    drop(file);
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(config_path, perms)?;
+        fs::set_permissions(path, perms)?;
     }
 
     Ok(())
@@ -292,16 +332,20 @@ mod tests {
 
     #[test]
     fn cost_estimation_handles_all_modalities() {
-        let text_cost = estimate_chunk_cost_usd("gemini-embedding-2", &TokenEstimate::text_only(1_000_000));
+        let text_cost =
+            estimate_chunk_cost_usd("gemini-embedding-2", &TokenEstimate::text_only(1_000_000));
         assert!((text_cost - 0.20).abs() < 1e-9);
 
-        let img_cost = estimate_chunk_cost_usd("gemini-embedding-2", &TokenEstimate::image_only(1_000_000));
+        let img_cost =
+            estimate_chunk_cost_usd("gemini-embedding-2", &TokenEstimate::image_only(1_000_000));
         assert!((img_cost - 0.45).abs() < 1e-9);
 
-        let audio_cost = estimate_chunk_cost_usd("gemini-embedding-2", &TokenEstimate::audio_only(1_000_000));
+        let audio_cost =
+            estimate_chunk_cost_usd("gemini-embedding-2", &TokenEstimate::audio_only(1_000_000));
         assert!((audio_cost - 6.50).abs() < 1e-9);
 
-        let video_cost = estimate_chunk_cost_usd("gemini-embedding-2", &TokenEstimate::video_only(1_000_000));
+        let video_cost =
+            estimate_chunk_cost_usd("gemini-embedding-2", &TokenEstimate::video_only(1_000_000));
         assert!((video_cost - 12.00).abs() < 1e-9);
 
         let blended = estimate_chunk_cost_usd(

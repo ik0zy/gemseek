@@ -220,8 +220,7 @@ pub fn dry_run_index(db: &Db, paths: &[PathBuf], opts: &IndexOptions) -> Result<
                     let total_tokens = tokens.total();
                     report.estimated_tokens_to_embed += total_tokens;
                     *report.tokens_by_kind.entry(file.kind).or_insert(0) += total_tokens;
-                    report.estimated_cost_usd_paid +=
-                        estimate_chunk_cost_usd(db.model(), &tokens);
+                    report.estimated_cost_usd_paid += estimate_chunk_cost_usd(db.model(), &tokens);
                 }
             }
         }
@@ -246,7 +245,17 @@ where
     let daily_count = db.get_daily_calls(&pt_date)?;
     let limiter = Arc::new(RateLimiter::new(opts.rate_limit, pt_date, daily_count));
     let stop_flag = Arc::new(AtomicBool::new(false));
-    run_index_with_control(db, client, paths, opts, limiter, stop_flag, false, on_progress).await
+    run_index_with_control(
+        db,
+        client,
+        paths,
+        opts,
+        limiter,
+        stop_flag,
+        false,
+        on_progress,
+    )
+    .await
 }
 
 /// Runs incremental, resumable indexing with a shared `RateLimiter` and external stop control.
@@ -302,9 +311,7 @@ where
     let mut session_vectors: HashMap<String, Vec<f32>> = HashMap::new();
 
     for summary in &root_summaries {
-        let seen_paths = seen_by_root
-            .entry(summary.root_path.clone())
-            .or_default();
+        let seen_paths = seen_by_root.entry(summary.root_path.clone()).or_default();
 
         for file in &summary.files {
             if check_stop(&stop_flag, check_db_stop, db) {
@@ -367,34 +374,30 @@ where
                 continue;
             }
 
-            let (chunks, warnings) = match chunk_file_path(
-                &file.abs_path,
-                file.kind,
-                &file.ext,
-                &chunker_cfg,
-            ) {
-                ChunkOutcome::Skipped(reason) => {
-                    let is_err = matches!(
-                        reason,
-                        SkipReason::EncryptedPdf
-                            | SkipReason::ParseError(_)
-                            | SkipReason::TooLarge(_)
-                    );
-                    record_skip_reason(
-                        &abs_str,
-                        reason,
-                        &mut stats.skipped_unsupported,
-                        &mut stats.skipped_too_large,
-                        &mut stats.skipped_error,
-                        &mut stats.errors,
-                    );
-                    if is_err && existing.is_some() {
-                        seen_paths.insert(abs_str);
+            let (chunks, warnings) =
+                match chunk_file_path(&file.abs_path, file.kind, &file.ext, &chunker_cfg) {
+                    ChunkOutcome::Skipped(reason) => {
+                        let is_err = matches!(
+                            reason,
+                            SkipReason::EncryptedPdf
+                                | SkipReason::ParseError(_)
+                                | SkipReason::TooLarge(_)
+                        );
+                        record_skip_reason(
+                            &abs_str,
+                            reason,
+                            &mut stats.skipped_unsupported,
+                            &mut stats.skipped_too_large,
+                            &mut stats.skipped_error,
+                            &mut stats.errors,
+                        );
+                        if is_err && existing.is_some() {
+                            seen_paths.insert(abs_str);
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                ChunkOutcome::Chunks { chunks, warnings } => (chunks, warnings),
-            };
+                    ChunkOutcome::Chunks { chunks, warnings } => (chunks, warnings),
+                };
 
             for w in warnings {
                 stats.errors.push(FileIssue {
@@ -443,8 +446,15 @@ where
             while !queue.is_empty() || !in_flight.is_empty() {
                 while in_flight.len() < concurrency && !queue.is_empty() {
                     if check_stop(&stop_flag, check_db_stop, db) {
-                        drain_in_flight(&mut in_flight, &chunks, db, &limiter, &mut session_vectors, &mut stats)
-                            .await?;
+                        drain_in_flight(
+                            &mut in_flight,
+                            &chunks,
+                            db,
+                            &limiter,
+                            &mut session_vectors,
+                            &mut stats,
+                        )
+                        .await?;
                         stats.interrupted = true;
                         return Ok(stats);
                     }
@@ -459,7 +469,8 @@ where
                             let idx = pending.chunk_idx;
                             let retries = pending.retries_429;
                             in_flight.push(async move {
-                                let outcome = client.embed_document(kind, rel, &chunk.payload).await;
+                                let outcome =
+                                    client.embed_document(kind, rel, &chunk.payload).await;
                                 InFlightChunkResult {
                                     chunk_idx: idx,
                                     retries_429: retries,
@@ -842,7 +853,9 @@ fn record_skip_reason(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{DEFAULT_AUDIO_CHUNK_SECS, DEFAULT_MAX_MEDIA_BYTES, DEFAULT_VIDEO_CHUNK_SECS};
+    use crate::config::{
+        DEFAULT_AUDIO_CHUNK_SECS, DEFAULT_MAX_MEDIA_BYTES, DEFAULT_VIDEO_CHUNK_SECS,
+    };
     use crate::types::FileKind;
     use std::fs;
     use std::sync::atomic::AtomicUsize;
@@ -901,7 +914,11 @@ mod tests {
                         .get(idx)
                         .cloned()
                         .unwrap_or_else(|| (200, ok_embed_body(128, 10)));
-                    let status_text = if status == 200 { "OK" } else { "Too Many Requests" };
+                    let status_text = if status == 200 {
+                        "OK"
+                    } else {
+                        "Too Many Requests"
+                    };
                     let http = format!(
                         "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -963,13 +980,9 @@ mod tests {
         ])
         .await;
 
-        let client = GeminiClient::new(
-            "TEST_MOCK_KEY".into(),
-            "gemini-embedding-2".into(),
-            128,
-        )
-        .unwrap()
-        .with_base_url(base_url);
+        let client = GeminiClient::new("TEST_MOCK_KEY".into(), "gemini-embedding-2".into(), 128)
+            .unwrap()
+            .with_base_url(base_url);
 
         let opts = IndexOptions {
             walk: WalkOptions {
@@ -1006,7 +1019,11 @@ mod tests {
         assert_eq!(s1.api_calls, 2);
         assert_eq!(s1.pending_chunks_saved, 2);
         assert_eq!(db.pending_embedding_count().unwrap(), 2);
-        assert!(db.get_file_record(&big_file.canonicalize().unwrap().to_string_lossy()).unwrap().is_none());
+        assert!(
+            db.get_file_record(&big_file.canonicalize().unwrap().to_string_lossy())
+                .unwrap()
+                .is_none()
+        );
 
         // Second run completes only the remaining 1 chunk and clears pending_embeddings
         let s2 = run_index(&mut db, &client, std::slice::from_ref(&docs), &opts, |_| {})
@@ -1017,7 +1034,11 @@ mod tests {
         assert_eq!(s2.api_calls, 1);
         assert_eq!(s2.chunks_reused, 2);
         assert_eq!(db.pending_embedding_count().unwrap(), 0);
-        assert!(db.get_file_record(&big_file.canonicalize().unwrap().to_string_lossy()).unwrap().is_some());
+        assert!(
+            db.get_file_record(&big_file.canonicalize().unwrap().to_string_lossy())
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 4);
 
         server.abort();
@@ -1055,13 +1076,9 @@ mod tests {
         ])
         .await;
 
-        let client = GeminiClient::new(
-            "TEST_MOCK_KEY".into(),
-            "gemini-embedding-2".into(),
-            128,
-        )
-        .unwrap()
-        .with_base_url(base_url);
+        let client = GeminiClient::new("TEST_MOCK_KEY".into(), "gemini-embedding-2".into(), 128)
+            .unwrap()
+            .with_base_url(base_url);
 
         let opts = IndexOptions {
             walk: WalkOptions {

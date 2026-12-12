@@ -560,7 +560,10 @@ mod tests {
         };
         assert_eq!(sa.audio, Some(PathBuf::from("clip.flac")));
         assert_eq!(sa.video, Some(PathBuf::from("scene.mkv")));
-        assert_eq!(sa.kinds, vec![FileKind::Audio, FileKind::Video, FileKind::Doc]);
+        assert_eq!(
+            sa.kinds,
+            vec![FileKind::Audio, FileKind::Video, FileKind::Doc]
+        );
 
         let c_bash = Cli::try_parse_from(["gemseek", "completions", "bash"]).unwrap();
         assert!(matches!(c_bash.command, Commands::Completions(_)));
@@ -569,7 +572,8 @@ mod tests {
         let c_fish = Cli::try_parse_from(["gemseek", "completions", "fish"]).unwrap();
         assert!(matches!(c_fish.command, Commands::Completions(_)));
 
-        let s_alias = Cli::try_parse_from(["gemseek", "search", "hello", "--kind", "docs,img"]).unwrap();
+        let s_alias =
+            Cli::try_parse_from(["gemseek", "search", "hello", "--kind", "docs,img"]).unwrap();
         let Commands::Search(sa2) = s_alias.command else {
             panic!("expected Search");
         };
@@ -579,7 +583,13 @@ mod tests {
     #[test]
     fn parses_tui_command() {
         let cli = Cli::try_parse_from([
-            "gemseek", "tui", "mapreduce", "--mode", "keyword", "--tab", "daemon",
+            "gemseek",
+            "tui",
+            "mapreduce",
+            "--mode",
+            "keyword",
+            "--tab",
+            "daemon",
         ])
         .unwrap();
         let Commands::Tui(args) = cli.command else {

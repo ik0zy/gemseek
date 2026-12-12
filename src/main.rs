@@ -31,8 +31,8 @@ use gemseek::gemini::GeminiClient;
 use gemseek::ignore::WalkOptions;
 use gemseek::indexer::{IndexOptions, ProgressEvent, dry_run_index, run_index_with_control};
 use gemseek::rate_limit::{
-    RateLimitConfig, RateLimiter, format_duration_human, format_utc_timestamp,
-    pacific_date_string, unix_now_secs,
+    RateLimitConfig, RateLimiter, format_duration_human, format_utc_timestamp, pacific_date_string,
+    unix_now_secs,
 };
 use gemseek::search::{SearchOptions, run_search};
 use gemseek::types::{
@@ -78,9 +78,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Commands::Status(args) => {
-            cmd_status(&db_path, &config_path, cli.api_key.as_deref(), req_model, req_dim, args)
-        }
+        Commands::Status(args) => cmd_status(
+            &db_path,
+            &config_path,
+            cli.api_key.as_deref(),
+            req_model,
+            req_dim,
+            args,
+        ),
         Commands::Remove(args) => cmd_remove(&db_path, req_model, req_dim, args),
         Commands::Auth(auth) => cmd_auth(&config_path, cli.api_key.as_deref(), auth.action),
         Commands::Daemon(daemon) => {
@@ -467,8 +472,7 @@ async fn cmd_search(
     }
     if args.mode == SearchMode::Keyword && has_media {
         return Err(GemseekError::InvalidConfig(
-            "`--image`, `--audio`, and `--video` cannot be used with `--mode keyword`."
-                .to_string(),
+            "`--image`, `--audio`, and `--video` cannot be used with `--mode keyword`.".to_string(),
         ));
     }
 
@@ -710,7 +714,10 @@ async fn cmd_daemon(
                     println!("Watching {} (pdf_pages={})", r.path, r.pdf_pages);
                 }
                 if status.running {
-                    println!("Triggered rescan on running daemon (pid {}).", status.pid.unwrap_or(0));
+                    println!(
+                        "Triggered rescan on running daemon (pid {}).",
+                        status.pid.unwrap_or(0)
+                    );
                 } else {
                     println!("Start the background daemon with `gemseek daemon start`.");
                 }
@@ -775,8 +782,15 @@ async fn cmd_daemon(
                 interval_secs: args.interval,
                 concurrency: args.concurrency,
             };
-            run_daemon_loop(db_path, config_path, flag_api_key, req_model, req_dim, overrides)
-                .await?;
+            run_daemon_loop(
+                db_path,
+                config_path,
+                flag_api_key,
+                req_model,
+                req_dim,
+                overrides,
+            )
+            .await?;
         }
         DaemonAction::InstallService => {
             let unit_path = install_systemd_service(db_path)?;
@@ -791,12 +805,10 @@ async fn cmd_daemon(
                 );
             }
         }
-        DaemonAction::UninstallService => {
-            match uninstall_systemd_service()? {
-                Some(path) => println!("Removed systemd user service: {}", path.display()),
-                None => println!("No systemd user service found."),
-            }
-        }
+        DaemonAction::UninstallService => match uninstall_systemd_service()? {
+            Some(path) => println!("Removed systemd user service: {}", path.display()),
+            None => println!("No systemd user service found."),
+        },
     }
     Ok(())
 }
@@ -905,10 +917,7 @@ fn print_index_stats_human(s: &IndexStats) {
     println!("  Tokens reported:      {}", s.tokens_used);
     if let Some(pause) = &s.paused_for_quota {
         println!();
-        println!(
-            "  Quota pause ({}): {}",
-            pause.kind, pause.reason
-        );
+        println!("  Quota pause ({}): {}", pause.kind, pause.reason);
         println!(
             "  Resume ETA:           {} (in ~{})",
             format_utc_timestamp(pause.resume_at_unix),

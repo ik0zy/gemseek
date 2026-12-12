@@ -2,7 +2,13 @@
 *.db
 *.db-wal
 *.db-shm
+daemon.log
+daemon.pid
+*.tmp
+*.swp
 .env
 .env.*
 !.env.example
 .DS_Store
+.vscode/
+.idea/

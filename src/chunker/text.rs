@@ -357,12 +357,7 @@ fn split_long_line(line: &str, max_chars: usize, overlap_chars: usize) -> Vec<St
     out
 }
 
-fn chunk_ipynb(
-    raw: &str,
-    kind: FileKind,
-    model: &str,
-    dimensions: usize,
-) -> Option<ChunkOutcome> {
+fn chunk_ipynb(raw: &str, kind: FileKind, model: &str, dimensions: usize) -> Option<ChunkOutcome> {
     let v: serde_json::Value = serde_json::from_str(raw).ok()?;
     let cells = v.get("cells")?.as_array()?;
     let mut sections: Vec<(String, String)> = Vec::new();
@@ -387,12 +382,11 @@ fn chunk_ipynb(
         if let Some(outputs) = cell.get("outputs").and_then(|o| o.as_array()) {
             let mut out_text = String::new();
             for o in outputs {
-                let text_part = json_string_or_lines(o.get("text"))
-                    .or_else_empty(|| {
-                        o.get("data")
-                            .map(|d| json_string_or_lines(d.get("text/plain")))
-                            .unwrap_or_default()
-                    });
+                let text_part = json_string_or_lines(o.get("text")).or_else_empty(|| {
+                    o.get("data")
+                        .map(|d| json_string_or_lines(d.get("text/plain")))
+                        .unwrap_or_default()
+                });
                 if !text_part.trim().is_empty() {
                     if !out_text.is_empty() {
                         out_text.push('\n');
@@ -410,7 +404,8 @@ fn chunk_ipynb(
             }
         }
 
-        if !cur_buf.is_empty() && cur_buf.chars().count() + cell_text.chars().count() + 2 > MAX_CHARS
+        if !cur_buf.is_empty()
+            && cur_buf.chars().count() + cell_text.chars().count() + 2 > MAX_CHARS
         {
             let loc = if cur_start == cur_end {
                 format!("cell {cur_start}")
@@ -1155,9 +1150,13 @@ mod tests {
             ]
         })
         .to_string();
-        let ChunkOutcome::Chunks { chunks: nb_c, .. } =
-            chunk_text_with_ext(FileKind::Code, "ipynb", nb.as_bytes(), "gemini-embedding-2", 768)
-        else {
+        let ChunkOutcome::Chunks { chunks: nb_c, .. } = chunk_text_with_ext(
+            FileKind::Code,
+            "ipynb",
+            nb.as_bytes(),
+            "gemini-embedding-2",
+            768,
+        ) else {
             panic!("expected ipynb chunks");
         };
         assert!(nb_c[0].fts_content.contains("Gradient descent notes"));
@@ -1165,9 +1164,13 @@ mod tests {
         assert!(!nb_c[0].fts_content.contains("HUGE_BASE64"));
 
         let srt = "1\n00:01:05,000 --> 00:01:12,500\n<i>Welcome to the lecture</i>\n\n2\n00:01:13,000 --> 00:01:20,000\nNeural networks explained\n";
-        let ChunkOutcome::Chunks { chunks: srt_c, .. } =
-            chunk_text_with_ext(FileKind::Text, "srt", srt.as_bytes(), "gemini-embedding-2", 768)
-        else {
+        let ChunkOutcome::Chunks { chunks: srt_c, .. } = chunk_text_with_ext(
+            FileKind::Text,
+            "srt",
+            srt.as_bytes(),
+            "gemini-embedding-2",
+            768,
+        ) else {
             panic!("expected srt chunks");
         };
         assert_eq!(srt_c[0].time_start_secs, Some(65));
@@ -1176,9 +1179,13 @@ mod tests {
         assert!(srt_c[0].fts_content.contains("Welcome to the lecture"));
 
         let eml = "From: alice@example.com\nSubject: Quarterly Roadmap\nContent-Type: text/html\n\n<html><body><h1>Goals</h1><p>Ship &amp; scale.</p><script>ignore()</script></body></html>";
-        let ChunkOutcome::Chunks { chunks: eml_c, .. } =
-            chunk_text_with_ext(FileKind::Text, "eml", eml.as_bytes(), "gemini-embedding-2", 768)
-        else {
+        let ChunkOutcome::Chunks { chunks: eml_c, .. } = chunk_text_with_ext(
+            FileKind::Text,
+            "eml",
+            eml.as_bytes(),
+            "gemini-embedding-2",
+            768,
+        ) else {
             panic!("expected eml chunks");
         };
         assert!(eml_c[0].fts_content.contains("Subject: Quarterly Roadmap"));
@@ -1208,9 +1215,13 @@ mod tests {
         assert_eq!(cues[3].0, 110);
         assert_eq!(cues[3].2, "Rolling through the silver rain");
 
-        let ChunkOutcome::Chunks { chunks, .. } =
-            chunk_text_with_ext(FileKind::Text, "lrc", lrc.as_bytes(), "gemini-embedding-2", 768)
-        else {
+        let ChunkOutcome::Chunks { chunks, .. } = chunk_text_with_ext(
+            FileKind::Text,
+            "lrc",
+            lrc.as_bytes(),
+            "gemini-embedding-2",
+            768,
+        ) else {
             panic!("expected lrc chunks");
         };
         assert_eq!(chunks.len(), 1);
@@ -1219,6 +1230,10 @@ mod tests {
         assert_eq!(chunks[0].locator, "00:12-01:55");
         assert!(chunks[0].fts_content.contains("title: Midnight Express"));
         assert!(chunks[0].fts_content.contains("artist: The Travelers"));
-        assert!(chunks[0].fts_content.contains("Meet me by the midnight train"));
+        assert!(
+            chunks[0]
+                .fts_content
+                .contains("Meet me by the midnight train")
+        );
     }
 }

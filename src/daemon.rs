@@ -621,7 +621,10 @@ pub async fn run_daemon_loop(
                         ]);
 
                         for issue in &stats.errors {
-                            append_log(&log_path, &format!("issue ({}): {}", issue.path, issue.reason));
+                            append_log(
+                                &log_path,
+                                &format!("issue ({}): {}", issue.path, issue.reason),
+                            );
                             state_writer.set_pairs(&[("last_error", &issue.reason)]);
                         }
 
@@ -1032,7 +1035,10 @@ pub fn estimate_completion_eta_secs(
     if rpd > 0 {
         let today_rem = rpd.saturating_sub(daily_calls_count);
         if remaining_chunks <= today_rem {
-            return (pause_wait.saturating_add(active_secs(remaining_chunks)), active_label);
+            return (
+                pause_wait.saturating_add(active_secs(remaining_chunks)),
+                active_label,
+            );
         }
         let after_today = remaining_chunks - today_rem;
         let next_mid_wait = next_pacific_midnight_unix(now_unix)
@@ -1258,8 +1264,10 @@ pub fn evaluate_indexing_progress(
             let or = r.remaining_chunks.max(1);
             r.completed_chunks = r.completed_chunks.saturating_add(rc);
             r.remaining_chunks = r.remaining_chunks.saturating_sub(rc);
-            r.estimated_remaining_tokens =
-                r.estimated_remaining_tokens.saturating_mul(r.remaining_chunks as u64) / or as u64;
+            r.estimated_remaining_tokens = r
+                .estimated_remaining_tokens
+                .saturating_mul(r.remaining_chunks as u64)
+                / or as u64;
             r.percent = compute_percent(
                 r.total_files,
                 r.indexed_files,
@@ -1505,11 +1513,13 @@ mod tests {
     #[test]
     fn matches_only_gemseek_daemon_run_cmdline() {
         assert!(is_gemseek_daemon_cmdline(
-            b"/home/saidul/.local/bin/gemseek\0--db\0/tmp/index.db\0daemon\0run\0"
+            b"/usr/local/bin/gemseek\0--db\0/tmp/index.db\0daemon\0run\0"
         ));
         assert!(is_gemseek_daemon_cmdline(b"gemseek\0daemon\0run\0"));
         assert!(!is_gemseek_daemon_cmdline(b"/usr/bin/pipewire\0"));
-        assert!(!is_gemseek_daemon_cmdline(b"/home/saidul/.local/bin/gemseek\0status\0"));
+        assert!(!is_gemseek_daemon_cmdline(
+            b"/usr/local/bin/gemseek\0status\0"
+        ));
         assert!(!is_gemseek_daemon_cmdline(b""));
     }
 
@@ -1562,7 +1572,10 @@ mod tests {
         // Unlimited (0/0/0) -> finishes in minutes, not days
         let (eta_unlim, by_unlim) =
             estimate_completion_eta_secs(2_000, 1_000_000, 0, 0, 0, 4, 950, None, now);
-        assert!(eta_unlim < 3_600, "expected <1h unlimited, got {eta_unlim}s");
+        assert!(
+            eta_unlim < 3_600,
+            "expected <1h unlimited, got {eta_unlim}s"
+        );
         assert_eq!(by_unlim, "API speed");
     }
 

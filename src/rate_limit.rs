@@ -466,9 +466,7 @@ pub fn parse_duration_str(raw: &str) -> Option<u64> {
         }
         let num_start = i;
         let mut saw_dot = false;
-        while i < bytes.len()
-            && (bytes[i].is_ascii_digit() || (!saw_dot && bytes[i] == b'.'))
-        {
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || (!saw_dot && bytes[i] == b'.')) {
             if bytes[i] == b'.' {
                 saw_dot = true;
             }
@@ -798,8 +796,7 @@ mod tests {
         ));
 
         let next_day_s = next_pacific_midnight_unix(base_s);
-        let r_next_day =
-            limiter.acquire_at_ms(&mut st, 10, next_day_s * 1000, next_day_s);
+        let r_next_day = limiter.acquire_at_ms(&mut st, 10, next_day_s * 1000, next_day_s);
         assert!(matches!(r_next_day, AcquireResult::Granted(_)));
         assert_eq!(st.daily_count, 0);
     }

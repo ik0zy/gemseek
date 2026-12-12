@@ -16,6 +16,8 @@ use crate::config::find_in_path;
 use crate::types::FileKind;
 
 const SOFFICE_TIMEOUT_SECS: u64 = 60;
+const MAX_ZIP_XML_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_IWORK_PDF_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Extracts and chunks rich office, presentation, spreadsheet, ebook, and RTF documents.
 pub fn chunk_doc(path: &Path, ext: &str, cfg: &ChunkerConfig) -> ChunkOutcome {
@@ -23,12 +25,27 @@ pub fn chunk_doc(path: &Path, ext: &str, cfg: &ChunkerConfig) -> ChunkOutcome {
         && !cfg.model.starts_with("gemini-embedding-001")
         && matches!(
             ext,
-            "pptx" | "pptm" | "ppsx" | "potx" | "ppt" | "pps" | "pot" | "odp" | "otp" | "docx"
-                | "doc" | "odt"
+            "pptx"
+                | "pptm"
+                | "ppsx"
+                | "potx"
+                | "ppt"
+                | "pps"
+                | "pot"
+                | "odp"
+                | "otp"
+                | "docx"
+                | "doc"
+                | "odt"
         )
         && let Some(pdf_bytes) = convert_with_soffice(path, "pdf")
     {
-        return chunk_pdf(&pdf_bytes, &cfg.model, cfg.dimensions, cfg.pdf_pages_per_chunk);
+        return chunk_pdf(
+            &pdf_bytes,
+            &cfg.model,
+            cfg.dimensions,
+            cfg.pdf_pages_per_chunk,
+        );
     }
 
     match ext {
@@ -66,7 +83,9 @@ where
 pub fn chunk_pptx_bytes(bytes: &[u8], cfg: &ChunkerConfig) -> ChunkOutcome {
     let mut archive = match ZipArchive::new(Cursor::new(bytes)) {
         Ok(a) => a,
-        Err(e) => return ChunkOutcome::Skipped(SkipReason::ParseError(format!("invalid pptx: {e}"))),
+        Err(e) => {
+            return ChunkOutcome::Skipped(SkipReason::ParseError(format!("invalid pptx: {e}")));
+        }
     };
 
     let mut slide_entries: Vec<(u32, String)> = Vec::new();
@@ -114,7 +133,9 @@ pub fn chunk_pptx_bytes(bytes: &[u8], cfg: &ChunkerConfig) -> ChunkOutcome {
 pub fn chunk_docx_bytes(bytes: &[u8], cfg: &ChunkerConfig) -> ChunkOutcome {
     let mut archive = match ZipArchive::new(Cursor::new(bytes)) {
         Ok(a) => a,
-        Err(e) => return ChunkOutcome::Skipped(SkipReason::ParseError(format!("invalid docx: {e}"))),
+        Err(e) => {
+            return ChunkOutcome::Skipped(SkipReason::ParseError(format!("invalid docx: {e}")));
+        }
     };
 
     let mut parts = Vec::new();
@@ -223,7 +244,9 @@ pub fn chunk_spreadsheet_bytes(bytes: &[u8], cfg: &ChunkerConfig) -> ChunkOutcom
 pub fn chunk_odt_bytes(bytes: &[u8], cfg: &ChunkerConfig) -> ChunkOutcome {
     let mut archive = match ZipArchive::new(Cursor::new(bytes)) {
         Ok(a) => a,
-        Err(e) => return ChunkOutcome::Skipped(SkipReason::ParseError(format!("invalid odt: {e}"))),
+        Err(e) => {
+            return ChunkOutcome::Skipped(SkipReason::ParseError(format!("invalid odt: {e}")));
+        }
     };
     let Some(xml) = read_zip_string(&mut archive, "content.xml") else {
         return ChunkOutcome::Skipped(SkipReason::Empty);
@@ -236,7 +259,9 @@ pub fn chunk_odt_bytes(bytes: &[u8], cfg: &ChunkerConfig) -> ChunkOutcome {
 pub fn chunk_odp_bytes(bytes: &[u8], cfg: &ChunkerConfig) -> ChunkOutcome {
     let mut archive = match ZipArchive::new(Cursor::new(bytes)) {
         Ok(a) => a,
-        Err(e) => return ChunkOutcome::Skipped(SkipReason::ParseError(format!("invalid odp: {e}"))),
+        Err(e) => {
+            return ChunkOutcome::Skipped(SkipReason::ParseError(format!("invalid odp: {e}")));
+        }
     };
     let Some(xml) = read_zip_string(&mut archive, "content.xml") else {
         return ChunkOutcome::Skipped(SkipReason::Empty);
@@ -259,7 +284,9 @@ pub fn chunk_rtf_bytes(bytes: &[u8], cfg: &ChunkerConfig) -> ChunkOutcome {
 pub fn chunk_epub_bytes(bytes: &[u8], cfg: &ChunkerConfig) -> ChunkOutcome {
     let mut archive = match ZipArchive::new(Cursor::new(bytes)) {
         Ok(a) => a,
-        Err(e) => return ChunkOutcome::Skipped(SkipReason::ParseError(format!("invalid epub: {e}"))),
+        Err(e) => {
+            return ChunkOutcome::Skipped(SkipReason::ParseError(format!("invalid epub: {e}")));
+        }
     };
 
     let spine_paths = resolve_epub_spine(&mut archive);
@@ -385,12 +412,9 @@ fn extract_ppt_records_text(data: &[u8]) -> String {
     while pos + 8 <= data.len() {
         let ver_inst = u16::from_le_bytes([data[pos], data[pos + 1]]);
         let rec_type = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
-        let rec_len = u32::from_le_bytes([
-            data[pos + 4],
-            data[pos + 5],
-            data[pos + 6],
-            data[pos + 7],
-        ]) as usize;
+        let rec_len =
+            u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                as usize;
         pos += 8;
 
         // Version 0x0F marks a container record whose payload holds nested child records.
@@ -463,9 +487,15 @@ fn chunk_legacy_doc(path: &Path, cfg: &ChunkerConfig) -> ChunkOutcome {
 fn chunk_iwork_bytes(bytes: &[u8], cfg: &ChunkerConfig) -> ChunkOutcome {
     if let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) {
         for candidate in ["QuickLook/Preview.pdf", "preview.pdf"] {
-            if let Ok(mut entry) = archive.by_name(candidate) {
+            if let Ok(entry) = archive.by_name(candidate) {
                 let mut pdf_bytes = Vec::new();
-                if entry.read_to_end(&mut pdf_bytes).is_ok() && !pdf_bytes.is_empty() {
+                if entry
+                    .take(MAX_IWORK_PDF_BYTES + 1)
+                    .read_to_end(&mut pdf_bytes)
+                    .is_ok()
+                    && !pdf_bytes.is_empty()
+                    && (pdf_bytes.len() as u64) <= MAX_IWORK_PDF_BYTES
+                {
                     if cfg.model.starts_with("gemini-embedding-001") {
                         return ChunkOutcome::Skipped(SkipReason::UnsupportedModel(
                             "iWork PDF preview requires gemini-embedding-2".to_string(),
@@ -547,9 +577,15 @@ fn convert_with_soffice(path: &Path, target_ext: &str) -> Option<Vec<u8>> {
 }
 
 fn read_zip_string(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Option<String> {
-    let mut entry = archive.by_name(name).ok()?;
+    let entry = archive.by_name(name).ok()?;
     let mut out = String::new();
-    entry.read_to_string(&mut out).ok()?;
+    entry
+        .take(MAX_ZIP_XML_BYTES + 1)
+        .read_to_string(&mut out)
+        .ok()?;
+    if out.len() as u64 > MAX_ZIP_XML_BYTES {
+        return None;
+    }
     Some(out)
 }
 

@@ -2,9 +2,7 @@
 
 use gpui::{AnyElement, Div, IntoElement, KeyDownEvent, ParentElement, Styled, div, px};
 
-use crate::theme::{
-    ACCENT, BG_INPUT, BORDER, FONT_UI, TEXT_MUTED, TEXT_PRIMARY, c,
-};
+use crate::theme::{ACCENT, BG_INPUT, BORDER, FONT_UI, TEXT_MUTED, TEXT_PRIMARY, c};
 
 /// Result of feeding a `KeyDownEvent` into a `TextBuffer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,10 +83,7 @@ impl TextBuffer {
     }
 
     pub fn insert_str(&mut self, s: &str) -> bool {
-        let cleaned: String = s
-            .chars()
-            .filter(|c| !c.is_control() || *c == ' ')
-            .collect();
+        let cleaned: String = s.chars().filter(|c| !c.is_control() || *c == ' ').collect();
         if cleaned.is_empty() {
             return false;
         }
@@ -138,7 +133,10 @@ impl TextBuffer {
         while i > 0 && !chars[i - 1].is_whitespace() {
             i -= 1;
         }
-        let rebuilt: String = chars[..i].iter().chain(chars[self.cursor..].iter()).collect();
+        let rebuilt: String = chars[..i]
+            .iter()
+            .chain(chars[self.cursor..].iter())
+            .collect();
         self.text = rebuilt;
         self.cursor = i;
         true

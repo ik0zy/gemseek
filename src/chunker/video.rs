@@ -167,7 +167,8 @@ pub fn chunk_video(path: &Path, ext: &str, cfg: &ChunkerConfig) -> ChunkOutcome 
         }
 
         let est_tokens = dur.clamp(1, MAX_VIDEO_FRAMES) * VIDEO_TOKENS_PER_FRAME;
-        let fts_content = build_video_fts(ext, &locator, &probe.tags_summary, &subtitles, start, end);
+        let fts_content =
+            build_video_fts(ext, &locator, &probe.tags_summary, &subtitles, start, end);
 
         let payload = ChunkPayload::InlineData { mime_type, data };
         let chunk_hash = compute_chunk_hash(&cfg.model, cfg.dimensions, FileKind::Video, &payload);
@@ -357,8 +358,8 @@ pub fn prepare_video_bytes(path: &Path) -> Result<(String, Vec<u8>)> {
         GemseekError::InvalidConfig("ffmpeg is required to prepare query video files".to_string())
     })?;
     let dur = (probe.duration_secs.ceil() as u64).min(MAX_VIDEO_CHUNK_SECS as u64);
-    let data = encode_video_segment(&ffmpeg, path, 0, dur.max(1))
-        .map_err(GemseekError::InvalidConfig)?;
+    let data =
+        encode_video_segment(&ffmpeg, path, 0, dur.max(1)).map_err(GemseekError::InvalidConfig)?;
     Ok(("video/mp4".to_string(), data))
 }
 

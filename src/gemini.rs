@@ -20,13 +20,24 @@ pub struct EmbedResult {
 }
 
 /// Async client for the Gemini `embedContent` REST endpoint.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GeminiClient {
     http: reqwest::Client,
     api_key: String,
     model: String,
     dimensions: usize,
     base_url: String,
+}
+
+impl std::fmt::Debug for GeminiClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeminiClient")
+            .field("api_key", &"[REDACTED]")
+            .field("model", &self.model)
+            .field("dimensions", &self.dimensions)
+            .field("base_url", &self.base_url)
+            .finish()
+    }
 }
 
 impl GeminiClient {
@@ -182,7 +193,14 @@ impl GeminiClient {
             })?;
             headers.insert("x-goog-api-key", key_header);
 
-            let resp = match self.http.post(&url).headers(headers).json(body).send().await {
+            let resp = match self
+                .http
+                .post(&url)
+                .headers(headers)
+                .json(body)
+                .send()
+                .await
+            {
                 Ok(r) => r,
                 Err(err) => {
                     if attempt + 1 < MAX_ATTEMPTS
@@ -479,5 +497,18 @@ mod tests {
             json["content"]["parts"][0]["text"],
             "task: search result | query: test"
         );
+    }
+
+    #[test]
+    fn gemini_client_debug_redacts_api_key() {
+        let client = GeminiClient::new(
+            "TEST_FAKE_SECRET_KEY_123456".to_string(),
+            "gemini-embedding-2".to_string(),
+            768,
+        )
+        .unwrap();
+        let formatted = format!("{client:?}");
+        assert!(formatted.contains("[REDACTED]"));
+        assert!(!formatted.contains("TEST_FAKE_SECRET_KEY_123456"));
     }
 }

@@ -46,12 +46,7 @@ pub fn prepare_image_bytes(path: &Path) -> Result<(String, Vec<u8>)> {
 }
 
 /// Prepares an image file on disk (including HEIC/HEIF/AVIF/JXL/SVG via external converters).
-pub fn chunk_image_path(
-    path: &Path,
-    ext: &str,
-    model: &str,
-    dimensions: usize,
-) -> ChunkOutcome {
+pub fn chunk_image_path(path: &Path, ext: &str, model: &str, dimensions: usize) -> ChunkOutcome {
     let prepared = match load_and_prepare_image(path, ext) {
         Ok(p) => p,
         Err(reason) => return ChunkOutcome::Skipped(reason),
@@ -72,7 +67,10 @@ pub fn chunk_image(ext: &str, bytes: &[u8], model: &str, dimensions: usize) -> C
     build_image_outcome(ext, prepared, model, dimensions)
 }
 
-fn load_and_prepare_image(path: &Path, ext: &str) -> std::result::Result<PreparedImage, SkipReason> {
+fn load_and_prepare_image(
+    path: &Path,
+    ext: &str,
+) -> std::result::Result<PreparedImage, SkipReason> {
     if needs_external_rasterizer(ext) {
         let converted = rasterize_with_external_tool(path, ext)?;
         return prepare_image_from_mem(&converted);
@@ -130,9 +128,8 @@ fn rasterize_with_external_tool(
             .output()
             .is_ok_and(|o| o.status.success());
         if ok && out_png.exists() {
-            return fs::read(&out_png).map_err(|e| {
-                SkipReason::ParseError(format!("failed reading magick output: {e}"))
-            });
+            return fs::read(&out_png)
+                .map_err(|e| SkipReason::ParseError(format!("failed reading magick output: {e}")));
         }
     }
 
@@ -145,9 +142,8 @@ fn rasterize_with_external_tool(
             .output()
             .is_ok_and(|o| o.status.success());
         if ok && out_png.exists() {
-            return fs::read(&out_png).map_err(|e| {
-                SkipReason::ParseError(format!("failed reading ffmpeg output: {e}"))
-            });
+            return fs::read(&out_png)
+                .map_err(|e| SkipReason::ParseError(format!("failed reading ffmpeg output: {e}")));
         }
     }
 

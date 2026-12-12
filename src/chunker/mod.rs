@@ -10,7 +10,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::config::{DEFAULT_AUDIO_CHUNK_SECS, DEFAULT_PDF_PAGES_PER_CHUNK, DEFAULT_VIDEO_CHUNK_SECS};
+use crate::config::{
+    DEFAULT_AUDIO_CHUNK_SECS, DEFAULT_PDF_PAGES_PER_CHUNK, DEFAULT_VIDEO_CHUNK_SECS,
+};
 use crate::types::{ChunkDraft, ChunkPayload, FileKind, TokenEstimate};
 
 /// Raw inline payload cap (~18.7 MB base64, safely below Gemini's 20 MB inline data cap).
@@ -149,7 +151,9 @@ pub fn chunk_file_path(
         },
         FileKind::Doc => doc::chunk_doc(path, ext, cfg),
         FileKind::Pdf => match fs::read(path) {
-            Ok(bytes) => pdf::chunk_pdf(&bytes, &cfg.model, cfg.dimensions, cfg.pdf_pages_per_chunk),
+            Ok(bytes) => {
+                pdf::chunk_pdf(&bytes, &cfg.model, cfg.dimensions, cfg.pdf_pages_per_chunk)
+            }
             Err(e) => ChunkOutcome::Skipped(SkipReason::ParseError(format!("read failed: {e}"))),
         },
         FileKind::Image => image::chunk_image_path(path, ext, &cfg.model, cfg.dimensions),

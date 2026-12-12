@@ -7,10 +7,9 @@ use std::process::{Command, Stdio};
 pub use gemseek::desktop::{
     AppSnapshot, AppTab, DaemonControl, MediaAttachment, PacingUpdate, add_watch_folder,
     clear_api_key, ensure_visual_thumbnail, format_eta_long, format_relative_age,
-    invalidate_progress_cache, key_source_label, load_snapshot, load_snapshot_light,
-    open_existing_parent_folder,
-    open_existing_path, preview_text_for_hit, remove_watch_folder, run_daemon_control,
-    save_api_key, save_pacing_settings, trigger_rescan,
+    invalidate_progress_cache, is_previewable_image_path, key_source_label, load_snapshot,
+    load_snapshot_light, open_existing_parent_folder, open_existing_path, preview_text_for_hit,
+    remove_watch_folder, run_daemon_control, save_api_key, save_pacing_settings, trigger_rescan,
 };
 
 pub fn launch_full_app(db_path: &Path, req_model: Option<&str>, req_dim: Option<usize>) {

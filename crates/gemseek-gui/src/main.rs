@@ -83,15 +83,7 @@ fn main() {
                 };
                 cx.open_window(opts, move |window, cx| {
                     cx.new(|cx| {
-                        LauncherView::new(
-                            db_path,
-                            config_path,
-                            req_model,
-                            req_dim,
-                            rt,
-                            window,
-                            cx,
-                        )
+                        LauncherView::new(db_path, config_path, req_model, req_dim, rt, window, cx)
                     })
                 })
                 .detach();
@@ -117,15 +109,7 @@ fn main() {
                 };
                 cx.open_window(opts, move |window, cx| {
                     cx.new(|cx| {
-                        WorkspaceView::new(
-                            db_path,
-                            config_path,
-                            req_model,
-                            req_dim,
-                            rt,
-                            window,
-                            cx,
-                        )
+                        WorkspaceView::new(db_path, config_path, req_model, req_dim, rt, window, cx)
                     })
                 })
                 .detach();

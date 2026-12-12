@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -134,10 +135,7 @@ fn roots_signature(roots: &[WatchRootConfig]) -> String {
         .join("|")
 }
 
-fn compute_cached_progress(
-    db_path: &Path,
-    daemon: &DaemonStatusReport,
-) -> IndexingProgressReport {
+fn compute_cached_progress(db_path: &Path, daemon: &DaemonStatusReport) -> IndexingProgressReport {
     if daemon.watch_roots.is_empty() {
         return IndexingProgressReport {
             limited_by: "idle".to_string(),
@@ -145,21 +143,18 @@ fn compute_cached_progress(
         };
     }
     let sig = roots_signature(&daemon.watch_roots);
-    let cached_inv = progress_cache()
-        .lock()
-        .ok()
-        .and_then(|guard| {
-            guard.as_ref().and_then(|entry| {
-                if entry.db_path == db_path
-                    && entry.roots_sig == sig
-                    && entry.scanned_at.elapsed() < Duration::from_secs(PROGRESS_CACHE_TTL_SECS)
-                {
-                    Some(entry.inventories.clone())
-                } else {
-                    None
-                }
-            })
-        });
+    let cached_inv = progress_cache().lock().ok().and_then(|guard| {
+        guard.as_ref().and_then(|entry| {
+            if entry.db_path == db_path
+                && entry.roots_sig == sig
+                && entry.scanned_at.elapsed() < Duration::from_secs(PROGRESS_CACHE_TTL_SECS)
+            {
+                Some(entry.inventories.clone())
+            } else {
+                None
+            }
+        })
+    });
 
     let inventories = match cached_inv {
         Some(inv) => inv,
@@ -577,10 +572,17 @@ pub fn ensure_visual_thumbnail(hit: &SearchHit) -> Option<PathBuf> {
     let key_input = format!("{}|{}|{}", hit.path, mtime, hit.locator);
     let hash = blake3::hash(key_input.as_bytes()).to_hex();
     let cache_dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("gemseek-thumbs");
+        .map(|d| PathBuf::from(d).join("gemseek-thumbs"))
+        .or_else(|| dirs::cache_dir().map(|d| d.join("gemseek").join("thumbs")))
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("gemseek-thumbs-{}", std::process::id()))
+        });
     let _ = fs::create_dir_all(&cache_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700));
+    }
     let out_path = cache_dir.join(format!("{}.png", &hash[..24]));
     if out_path.is_file() {
         return Some(out_path);
@@ -645,7 +647,14 @@ pub fn ensure_visual_thumbnail(hit: &SearchHit) -> Option<PathBuf> {
         _ => return None,
     };
 
-    let tmp_path = cache_dir.join(format!("{}.tmp", &hash[..24]));
+    static THUMB_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = THUMB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = cache_dir.join(format!(
+        "{}.{}.{}.tmp",
+        &hash[..24],
+        std::process::id(),
+        seq
+    ));
     fs::write(&tmp_path, &png_bytes).ok()?;
     let _ = fs::rename(&tmp_path, &out_path);
     prune_thumb_cache(&cache_dir);
@@ -801,8 +810,9 @@ pub fn complete_fs_path(raw_input: &str, dirs_only: bool, media_only: bool) -> P
             continue;
         }
         if media_only && !is_dir {
-            let ok = classify_path(&path)
-                .is_some_and(|(k, _)| matches!(k, FileKind::Image | FileKind::Audio | FileKind::Video));
+            let ok = classify_path(&path).is_some_and(|(k, _)| {
+                matches!(k, FileKind::Image | FileKind::Audio | FileKind::Video)
+            });
             if !ok {
                 continue;
             }
@@ -897,6 +907,7 @@ fn spawn_detached(mut cmd: Command) -> bool {
 }
 
 /// Opens a file or folder with `xdg-open`, returning an explicit error if missing on disk.
+/// Opens `path` with the desktop default handler, returning an explicit error if missing on disk.
 pub fn open_existing_path(path: &Path) -> Result<(), &'static str> {
     if !path.exists() {
         return Err("File no longer exists on disk");
@@ -904,7 +915,7 @@ pub fn open_existing_path(path: &Path) -> Result<(), &'static str> {
     if open_path(path) {
         Ok(())
     } else {
-        Err("xdg-open failed")
+        Err("Failed to open path with system handler")
     }
 }
 
@@ -919,14 +930,30 @@ pub fn open_existing_parent_folder(path: &Path) -> Result<(), &'static str> {
     if open_path(parent) {
         Ok(())
     } else {
-        Err("xdg-open failed")
+        Err("Failed to open path with system handler")
     }
 }
 
-/// Opens a file or folder with the desktop default handler (`xdg-open`).
+/// Opens a file or folder with the desktop default handler (`xdg-open`, `open`, or `start`).
 pub fn open_path(path: &Path) -> bool {
-    let mut cmd = Command::new("xdg-open");
-    cmd.arg(path);
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(path);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", ""]).arg(path);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
     spawn_detached(cmd)
 }
 
@@ -935,25 +962,34 @@ pub fn open_parent_folder(path: &Path) -> bool {
     path.parent().is_some_and(open_path)
 }
 
-/// Copies text to the system clipboard via `wl-copy` (Wayland) or `xclip` (X11).
+/// Copies text to the system clipboard via `wl-copy`/`xclip`/`xsel` (Linux) or `pbcopy` (macOS).
 pub fn copy_to_clipboard(text: &str) -> bool {
-    let candidates: [(&str, &[&str]); 2] = [
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    #[cfg(not(target_os = "macos"))]
+    let candidates: &[(&str, &[&str])] = &[
         ("wl-copy", &[]),
         ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
     ];
     for (bin, args) in candidates {
         let spawned = Command::new(bin)
-            .args(args)
+            .args(*args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
         if let Ok(mut child) = spawned {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
+            if let Some(mut stdin) = child.stdin.take()
+                && stdin.write_all(text.as_bytes()).is_err()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                continue;
             }
-            let _ = child.wait();
-            return true;
+            if child.wait().is_ok_and(|s| s.success()) {
+                return true;
+            }
         }
     }
     false
@@ -1085,7 +1121,9 @@ mod tests {
         }
         assert_eq!(
             seen,
-            ["TEXT", "CODE", "DOC", "PDF", "IMAGE", "AUDIO", "VIDEO", "ALL"]
+            [
+                "TEXT", "CODE", "DOC", "PDF", "IMAGE", "AUDIO", "VIDEO", "ALL"
+            ]
         );
         assert_eq!(next_kind_filter(None, false), Some(FileKind::Video));
     }
@@ -1167,8 +1205,18 @@ mod tests {
 
         let media = complete_fs_path(&prefix, false, true);
         assert_eq!(media.candidates.len(), 3); // 2 dirs + 1 png, excludes .txt
-        assert!(media.candidates.iter().any(|c| c.ends_with("alpha_pic.png")));
-        assert!(!media.candidates.iter().any(|c| c.ends_with("alpha_note.txt")));
+        assert!(
+            media
+                .candidates
+                .iter()
+                .any(|c| c.ends_with("alpha_pic.png"))
+        );
+        assert!(
+            !media
+                .candidates
+                .iter()
+                .any(|c| c.ends_with("alpha_note.txt"))
+        );
 
         // Browsing a directory directly (trailing `/`) prepends `../` for parent navigation
         let browse = complete_fs_path(&format!("{}/", dir.path().display()), true, false);
@@ -1179,9 +1227,7 @@ mod tests {
     fn streaming_line_window_reads_around_target_line() {
         let dir = tempfile::TempDir::new().unwrap();
         let file = dir.path().join("big.csv");
-        let content: String = (1..=200)
-            .map(|i| format!("row_{i},value_{i}\n"))
-            .collect();
+        let content: String = (1..=200).map(|i| format!("row_{i},value_{i}\n")).collect();
         fs::write(&file, content).unwrap();
 
         let (first_no, lines) = read_line_window(&file, 150, 3, 10).unwrap();

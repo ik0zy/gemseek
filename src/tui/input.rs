@@ -197,11 +197,7 @@ impl TextInput {
         let len = chars.len();
         let cur = self.cursor.min(len);
 
-        let scroll = if cur >= width {
-            cur + 1 - width
-        } else {
-            0
-        };
+        let scroll = if cur >= width { cur + 1 - width } else { 0 };
         let end = (scroll + width).min(len);
         let slice: String = chars[scroll..end].iter().collect();
         (slice, cur.saturating_sub(scroll), scroll)

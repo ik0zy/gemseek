@@ -308,9 +308,7 @@ fn build_audio_fts(
             let capped: String = lines.chars().take(MAX_TIMED_LYRICS_CHARS).collect();
             fts_parts.push(capped);
         }
-    } else if is_first_chunk
-        && let Some(raw) = unsynced_lyrics
-    {
+    } else if is_first_chunk && let Some(raw) = unsynced_lyrics {
         let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
         if !normalized.is_empty() {
             let capped: String = normalized.chars().take(MAX_UNSYNCED_LYRICS_CHARS).collect();
@@ -359,9 +357,8 @@ pub fn chunk_audio(path: &Path, ext: &str, cfg: &ChunkerConfig) -> ChunkOutcome 
     }
 
     let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
-    let can_passthrough = windows.len() == 1
-        && matches!(ext, "mp3" | "wav")
-        && file_size <= PASSTHROUGH_AUDIO_BYTES;
+    let can_passthrough =
+        windows.len() == 1 && matches!(ext, "mp3" | "wav") && file_size <= PASSTHROUGH_AUDIO_BYTES;
 
     let ffmpeg = if can_passthrough {
         None
@@ -390,10 +387,7 @@ pub fn chunk_audio(path: &Path, ext: &str, cfg: &ChunkerConfig) -> ChunkOutcome 
         })
         .unwrap_or_default();
     let unsynced_lyrics: Option<&str> = if timed_lyrics.is_empty() {
-        probe
-            .embedded_lyrics
-            .as_deref()
-            .or(sidecar_lrc.as_deref())
+        probe.embedded_lyrics.as_deref().or(sidecar_lrc.as_deref())
     } else {
         None
     };
@@ -583,13 +577,11 @@ pub fn prepare_audio_bytes(path: &Path) -> Result<(String, Vec<u8>)> {
         return Ok((mime.to_string(), fs::read(path)?));
     }
     let ffmpeg = find_in_path("ffmpeg").ok_or_else(|| {
-        GemseekError::InvalidConfig(
-            "ffmpeg is required to transcode query audio files".to_string(),
-        )
+        GemseekError::InvalidConfig("ffmpeg is required to transcode query audio files".to_string())
     })?;
     let dur = (probe.duration_secs.ceil() as u64).min(MAX_AUDIO_CHUNK_SECS as u64);
-    let (mime, data) = encode_audio_segment(&ffmpeg, path, 0, dur.max(1))
-        .map_err(GemseekError::InvalidConfig)?;
+    let (mime, data) =
+        encode_audio_segment(&ffmpeg, path, 0, dur.max(1)).map_err(GemseekError::InvalidConfig)?;
     if data.len() > MAX_INLINE_BYTES {
         return Err(GemseekError::InvalidConfig(
             "Query audio clip exceeds 14 MB inline cap".to_string(),
@@ -694,15 +686,51 @@ mod tests {
         let probe_ogg = parse_probe_json(ogg_json.as_bytes()).unwrap();
         assert!(probe_ogg.tags_summary.contains("title: Ocean Song"));
         let cues = parse_lrc_cues(probe_ogg.embedded_lyrics.as_deref().unwrap());
-        let fts_win1 = build_audio_fts("ogg", "00:00-01:00", &probe_ogg.tags_summary, &cues, None, 0, 60, true);
-        let fts_win2 = build_audio_fts("ogg", "00:55-01:30", &probe_ogg.tags_summary, &cues, None, 55, 90, false);
+        let fts_win1 = build_audio_fts(
+            "ogg",
+            "00:00-01:00",
+            &probe_ogg.tags_summary,
+            &cues,
+            None,
+            0,
+            60,
+            true,
+        );
+        let fts_win2 = build_audio_fts(
+            "ogg",
+            "00:55-01:30",
+            &probe_ogg.tags_summary,
+            &cues,
+            None,
+            55,
+            90,
+            false,
+        );
         assert!(fts_win1.contains("Golden sunlight"));
         assert!(!fts_win1.contains("Silver moon"));
         assert!(fts_win2.contains("Silver moon"));
 
         // Unsynced lyrics attached only to first chunk
-        let u1 = build_audio_fts("mp3", "00:00-02:00", "", &[], Some("Meet me by the midnight train"), 0, 120, true);
-        let u2 = build_audio_fts("mp3", "01:55-03:00", "", &[], Some("Meet me by the midnight train"), 115, 180, false);
+        let u1 = build_audio_fts(
+            "mp3",
+            "00:00-02:00",
+            "",
+            &[],
+            Some("Meet me by the midnight train"),
+            0,
+            120,
+            true,
+        );
+        let u2 = build_audio_fts(
+            "mp3",
+            "01:55-03:00",
+            "",
+            &[],
+            Some("Meet me by the midnight train"),
+            115,
+            180,
+            false,
+        );
         assert!(u1.contains("Meet me by the midnight train"));
         assert!(!u2.contains("Meet me by the midnight train"));
     }
@@ -742,7 +770,11 @@ mod tests {
         let ChunkOutcome::Chunks { chunks, .. } = chunk_audio(&flac_embedded, "flac", &cfg) else {
             panic!("expected embedded lyrics chunks");
         };
-        assert!(chunks[0].fts_content.contains("Golden sunlight on the ocean waves"));
+        assert!(
+            chunks[0]
+                .fts_content
+                .contains("Golden sunlight on the ocean waves")
+        );
 
         let flac_sidecar = dir.path().join("sidecar.flac");
         let ok2 = Command::new(&ffmpeg)
@@ -766,8 +798,9 @@ mod tests {
         )
         .unwrap();
 
-        let ChunkOutcome::Chunks { chunks: sc_chunks, .. } =
-            chunk_audio(&flac_sidecar, "flac", &cfg)
+        let ChunkOutcome::Chunks {
+            chunks: sc_chunks, ..
+        } = chunk_audio(&flac_sidecar, "flac", &cfg)
         else {
             panic!("expected sidecar lrc chunks");
         };

@@ -21,8 +21,9 @@ use gpui::{
 };
 
 use crate::state::{
-    AppSnapshot, MediaAttachment, ensure_visual_thumbnail, launch_full_app, load_snapshot_light,
-    open_existing_parent_folder, open_existing_path, preview_text_for_hit,
+    AppSnapshot, MediaAttachment, ensure_visual_thumbnail, is_previewable_image_path,
+    launch_full_app, load_snapshot_light, open_existing_parent_folder, open_existing_path,
+    preview_text_for_hit,
 };
 use crate::text_input::{InputEdit, TextBuffer};
 use crate::theme::{
@@ -128,9 +129,7 @@ impl LauncherView {
     }
 
     fn refresh_preview(&mut self, cx: &mut Context<Self>) {
-        let want = self
-            .selected_hit()
-            .map(|h| (h.path.clone(), h.line_start));
+        let want = self.selected_hit().map(|h| (h.path.clone(), h.line_start));
         if want == self.preview_for {
             return;
         }
@@ -150,7 +149,7 @@ impl LauncherView {
             self.thumb_path = None;
             return;
         };
-        if is_previewable_image(&hit) {
+        if hit.kind == FileKind::Image && is_previewable_image_path(Path::new(&hit.path)) {
             self.thumb_path = Some(PathBuf::from(&hit.path));
             return;
         }
@@ -315,8 +314,9 @@ impl LauncherView {
                     let api_key = maybe_key.ok_or_else(|| {
                         "No API key configured. Press Ctrl+, to open Settings.".to_string()
                     })?;
-                    let client = GeminiClient::new(api_key, db.model().to_string(), db.dimensions())
-                        .map_err(|e| e.to_string())?;
+                    let client =
+                        GeminiClient::new(api_key, db.model().to_string(), db.dimensions())
+                            .map_err(|e| e.to_string())?;
                     rt.block_on(run_search(&db, Some(&client), &opts))
                         .map_err(|e| e.to_string())
                 })
@@ -548,11 +548,10 @@ impl LauncherView {
                     .flex_shrink_0()
                     .child("◆"),
             )
-            .child(self.query.render_inline(
-                "Search files, code, lyrics, quotes…",
-                true,
-                16.5,
-            ));
+            .child(
+                self.query
+                    .render_inline("Search files, code, lyrics, quotes…", true, 16.5),
+            );
 
         if let Some(att) = &self.media {
             bar = bar.child(
@@ -641,7 +640,13 @@ impl LauncherView {
                     } else {
                         c(BG_ELEVATED)
                     })
-                    .hover(|s| s.bg(if self.kind.is_some() { c(ACCENT_TINT) } else { c(BG_HOVER) }))
+                    .hover(|s| {
+                        s.bg(if self.kind.is_some() {
+                            c(ACCENT_TINT)
+                        } else {
+                            c(BG_HOVER)
+                        })
+                    })
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if self.kind.is_some() {
@@ -1074,22 +1079,4 @@ impl Render for LauncherView {
             .child(hairline_h())
             .child(self.render_footer(cx))
     }
-}
-
-pub fn is_previewable_image(hit: &SearchHit) -> bool {
-    if hit.kind != FileKind::Image {
-        return false;
-    }
-    let p = Path::new(&hit.path);
-    if !p.is_file() {
-        return false;
-    }
-    let ext = p
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    matches!(
-        ext.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff" | "tif" | "ico" | "svg"
-    )
 }

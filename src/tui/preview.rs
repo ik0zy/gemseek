@@ -1,7 +1,7 @@
 //! Live in-terminal preview engine for `gemseek tui`:
 //! - Context-aware, line-numbered, syntax-colored & query-highlighted text/code excerpts.
 //! - True-color half-block (`▀`) image renderer (zero extra dependencies, works in every true-color terminal).
-//! - Background async frame decoding for images, videos (via `ffmpeg`), and PDF pages (via `pdftoppm`).
+//! - Background async frame decoding for images and video frames (via `ffmpeg`).
 
 use std::collections::VecDeque;
 use std::fs;
@@ -44,7 +44,7 @@ pub struct TextPreview {
     pub initial_scroll: u16,
 }
 
-/// Decoded true-color half-block visual preview (image, video frame, or PDF page).
+/// Decoded true-color half-block visual preview (image or video frame).
 #[derive(Debug, Clone)]
 pub struct VisualPreview {
     pub label: String,
@@ -77,10 +77,7 @@ pub struct VisualPreviewCache {
 
 impl VisualPreviewCache {
     pub fn get(&self, key: &VisualCacheKey) -> Option<&Option<VisualPreview>> {
-        self.entries
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v)
+        self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
     pub fn insert(&mut self, key: VisualCacheKey, value: Option<VisualPreview>) {
@@ -221,7 +218,8 @@ pub fn build_text_preview(hit: &SearchHit, query: &str) -> TextPreview {
     } else {
         for raw_line in hit.snippet.lines() {
             let expanded = raw_line.replace('\t', "    ");
-            let spans = highlight_query_terms(&expanded, Style::default().fg(TEXT_SECONDARY), &terms);
+            let spans =
+                highlight_query_terms(&expanded, Style::default().fg(TEXT_SECONDARY), &terms);
             out.push(Line::from(spans));
         }
     }
@@ -261,10 +259,7 @@ pub fn highlight_query_terms(
 
     // Build a char-level highlight mask so Unicode case folding never slices mid-char.
     let chars: Vec<char> = text.chars().collect();
-    let lower_chars: Vec<char> = chars
-        .iter()
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    let lower_chars: Vec<char> = chars.iter().map(|c| c.to_ascii_lowercase()).collect();
     let mut matched = vec![false; chars.len()];
 
     for term in terms {
@@ -296,7 +291,10 @@ pub fn highlight_query_terms(
             end += 1;
         }
         let seg: String = chars[start..end].iter().collect();
-        spans.push(Span::styled(seg, if is_m { match_style } else { base_style }));
+        spans.push(Span::styled(
+            seg,
+            if is_m { match_style } else { base_style },
+        ));
         start = end;
     }
     spans
@@ -502,7 +500,9 @@ pub fn render_image_halfblocks(
         target_h += 1;
     }
 
-    let resized = img.resize_exact(target_w, target_h, FilterType::Triangle).to_rgba8();
+    let resized = img
+        .resize_exact(target_w, target_h, FilterType::Triangle)
+        .to_rgba8();
 
     let blend = |p: [u8; 4]| -> (u8, u8, u8) {
         let a = p[3] as u32;
@@ -628,41 +628,11 @@ pub fn decode_visual_preview(
                 lines,
             })
         }
-        FileKind::Pdf => {
-            let page = hit.page_start.unwrap_or(1).max(1);
-            let out = Command::new("pdftoppm")
-                .args([
-                    "-png",
-                    "-scale-to",
-                    "480",
-                    "-f",
-                    &page.to_string(),
-                    "-l",
-                    &page.to_string(),
-                    "-singlefile",
-                ])
-                .arg(path)
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .ok()?;
-            if !out.status.success() || out.stdout.is_empty() {
-                return None;
-            }
-            let img = image::load_from_memory(&out.stdout).ok()?;
-            let dims = img.dimensions();
-            let lines = render_image_halfblocks(&img, max_cols, max_rows);
-            Some(VisualPreview {
-                label: format!("PDF page {page}"),
-                natural_dims: dims,
-                lines,
-            })
-        }
         _ => None,
     }
 }
 
-/// Spawns a one-shot background thread to decode an image/video/PDF frame without blocking UI input.
+/// Spawns a one-shot background thread to decode an image or video frame without blocking UI input.
 pub fn spawn_visual_preview(
     tx: Sender<VisualPreviewResult>,
     seq: u64,
@@ -706,7 +676,8 @@ mod tests {
     #[test]
     fn query_term_highlighter_marks_case_insensitive_matches() {
         let terms = extract_highlight_terms("Rust async");
-        let spans = highlight_query_terms("Async RUST code", Style::default().fg(TEXT_CODE), &terms);
+        let spans =
+            highlight_query_terms("Async RUST code", Style::default().fg(TEXT_CODE), &terms);
         let highlighted: Vec<&str> = spans
             .iter()
             .filter(|s| s.style.bg == Some(MATCH_BG))

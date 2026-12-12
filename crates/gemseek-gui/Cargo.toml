@@ -10,6 +10,3 @@ gemseek = { path = "../.." }
 gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "signal", "net"] }
-
-[dev-dependencies]
-tempfile = "3"

@@ -143,12 +143,13 @@ gemseek search "database migrations" --json
 
 ### Interactive TUI & Native GPUI Desktop App
 
-- **Terminal TUI (`gemseek tui`):** Fast Raycast-style terminal search built with `ratatui`. Typing runs instant offline FTS5 search (0 API calls); press `Enter` to run 1 Gemini semantic search, `↑`/`↓` + `Enter` to open the file (`xdg-open`), `Tab` to filter by modality, `Ctrl+T` to switch mode, `Ctrl+O` to open folder, `Ctrl+Y` to copy path, `Esc` to quit.
+- **Terminal Workstation TUI (`gemseek tui`):** Full-featured, mouse-interactive Obsidian terminal workspace built with `ratatui` matching the desktop app across 4 tabs (`Search`, `Folders`, `Daemon`, `Settings` — switch via clicks or `Alt+1..4`, or launch directly with `--tab`). Typing runs instant offline FTS5 search (0 API calls) with live syntax-tinted & query-highlighted code/text previews plus async true-color half-block (`▀`) image, video frame, and PDF page previews; press `Enter` or click `Search ↵` for 1 Gemini semantic/cross-modal search, double-click or `Enter` again to open, scroll with mouse wheel, drag the split divider, `Ctrl+E` to expand preview, `Ctrl+F` to attach media, `F1` for full controls.
 - **Raycast-style Quick Launcher (`gemseek-gui --launcher`):** Centered floating native GPUI command bar (Wayland + Vulkan, 0 MB RAM / 0% CPU when closed). Bind to a desktop shortcut such as `Alt+Space`; press `Ctrl+,` to open the full app.
 - **Full Desktop App (`gemseek-gui`):** Fullscreen-capable (`F11`) desktop workspace with Search (including real image thumbnails and media query attachment), Folders & Index management, live Daemon & Usage monitor + logs, and Settings & API Key management.
 
 ```bash
-gemseek tui                          # interactive terminal command bar
+gemseek tui                          # full mouse-interactive terminal workstation
+gemseek tui --tab daemon             # open directly on Daemon & Usage monitor
 gemseek-gui --launcher               # Raycast-style floating quick search
 gemseek-gui                          # full desktop workspace window
 ```

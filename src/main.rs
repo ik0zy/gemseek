@@ -107,6 +107,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             req_dim,
             args.query,
             args.mode,
+            args.tab,
         ),
     }
 }

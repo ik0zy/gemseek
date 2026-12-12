@@ -6,6 +6,7 @@ use crate::config::{
     DEFAULT_AUDIO_CHUNK_SECS, DEFAULT_CONCURRENCY, DEFAULT_DAEMON_INTERVAL_SECS, DEFAULT_RPD_LIMIT,
     DEFAULT_RPM_LIMIT, DEFAULT_TPM_LIMIT, DEFAULT_VIDEO_CHUNK_SECS,
 };
+use crate::desktop::AppTab;
 use crate::types::{FileKind, SearchMode};
 
 #[derive(Debug, Parser)]
@@ -56,7 +57,7 @@ pub enum Commands {
     /// Run and manage the continuous background indexing daemon
     Daemon(DaemonArgs),
 
-    /// Interactive terminal search (offline as you type, Enter for semantic search)
+    /// Full-featured, mouse-interactive terminal workspace (Search, Folders, Daemon, Settings)
     Tui(TuiArgs),
 
     /// Generate shell Tab-completion script (bash, zsh, fish, powershell, elvish)
@@ -72,6 +73,10 @@ pub struct TuiArgs {
     /// Retrieval mode used when pressing Enter (hybrid, vector, keyword)
     #[arg(long, value_enum, default_value_t = SearchMode::Hybrid)]
     pub mode: SearchMode,
+
+    /// Initial workspace tab to open (search, folders, daemon, settings)
+    #[arg(long, value_enum, default_value_t = AppTab::Search)]
+    pub tab: AppTab,
 }
 
 #[derive(Debug, Args)]
@@ -573,12 +578,16 @@ mod tests {
 
     #[test]
     fn parses_tui_command() {
-        let cli = Cli::try_parse_from(["gemseek", "tui", "mapreduce", "--mode", "keyword"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "gemseek", "tui", "mapreduce", "--mode", "keyword", "--tab", "daemon",
+        ])
+        .unwrap();
         let Commands::Tui(args) = cli.command else {
             panic!("expected Tui");
         };
         assert_eq!(args.query.as_deref(), Some("mapreduce"));
         assert_eq!(args.mode, SearchMode::Keyword);
+        assert_eq!(args.tab, AppTab::Daemon);
         assert!(Cli::try_parse_from(["gemseek", "tui"]).is_ok());
     }
 }

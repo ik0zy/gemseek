@@ -2204,7 +2204,6 @@ dependencies = [
  "gemseek",
  "gpui",
  "gpui_platform",
- "tempfile",
  "tokio",
 ]
 

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -16,13 +16,15 @@ use crate::config::{
 use crate::db::Db;
 use crate::error::{GemseekError, Result};
 use crate::gemini::GeminiClient;
-use crate::ignore::WalkOptions;
+use crate::ignore::{WalkOptions, walk_root};
 use crate::indexer::{IndexOptions, ProgressEvent, run_index_with_control};
 use crate::rate_limit::{
-    RateLimitConfig, RateLimiter, format_duration_human, format_utc_timestamp, pacific_date_string,
-    unix_now_secs,
+    RateLimitConfig, RateLimiter, format_duration_human, format_utc_timestamp,
+    next_pacific_midnight_unix, pacific_date_string, unix_now_secs,
 };
-use crate::types::DaemonStatusReport;
+use crate::types::{
+    DaemonStatusReport, FileKind, IndexingProgressReport, WatchRootConfig, WatchRootProgress,
+};
 
 const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -926,6 +928,419 @@ pub fn daemon_status(
     })
 }
 
+/// Fast, metadata-only estimate of chunk count and input tokens for an unindexed file.
+/// Avoids reading file contents or invoking external tools so progress scans stay instant.
+pub fn estimate_file_chunks_and_tokens(
+    kind: FileKind,
+    size_bytes: u64,
+    root_cfg: &WatchRootConfig,
+) -> (usize, u64) {
+    let sz = size_bytes.max(1);
+    match kind {
+        FileKind::Text | FileKind::Code => {
+            let chunks = sz.div_ceil(2_200).max(1) as usize;
+            let tokens = (sz / 4).max(16);
+            (chunks, tokens)
+        }
+        FileKind::Doc => {
+            let chunks = sz.div_ceil(12_000).max(1) as usize;
+            let tokens = (chunks as u64).saturating_mul(500);
+            (chunks, tokens)
+        }
+        FileKind::Pdf => {
+            let pages = sz.div_ceil(55_000).max(1);
+            let ppc = root_cfg.pdf_pages.max(1) as u64;
+            let chunks = pages.div_ceil(ppc).max(1) as usize;
+            let tokens = pages.saturating_mul(350);
+            (chunks, tokens)
+        }
+        FileKind::Image => (1, 258),
+        FileKind::Audio => {
+            let secs = (sz / 24_000).max(10);
+            let win = root_cfg.audio_secs.max(10) as u64;
+            let chunks = secs.div_ceil(win).max(1) as usize;
+            let tokens = secs.saturating_mul(32);
+            (chunks, tokens)
+        }
+        FileKind::Video => {
+            let secs = (sz / 150_000).max(10);
+            let v_win = root_cfg.video_secs.max(10) as u64;
+            let v_chunks = secs.div_ceil(v_win).max(1) as usize;
+            let mut total_chunks = v_chunks;
+            let mut total_tokens = secs.saturating_mul(263);
+            if root_cfg.video_audio {
+                let a_win = root_cfg.audio_secs.max(10) as u64;
+                total_chunks += secs.div_ceil(a_win).max(1) as usize;
+                total_tokens = total_tokens.saturating_add(secs.saturating_mul(32));
+            }
+            (total_chunks, total_tokens)
+        }
+    }
+}
+
+/// Computes a quota-aware full-completion ETA (in seconds) and bottleneck label.
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_completion_eta_secs(
+    remaining_chunks: usize,
+    remaining_tokens: u64,
+    rpm: usize,
+    tpm: u64,
+    rpd: usize,
+    concurrency: usize,
+    daily_calls_count: usize,
+    resume_at: Option<i64>,
+    now_unix: i64,
+) -> (u64, String) {
+    if remaining_chunks == 0 {
+        return (0, "complete".to_string());
+    }
+
+    let net_cpm = (concurrency.max(1) as f64 * 45.0).clamp(30.0, 360.0);
+    let rpm_cpm = if rpm > 0 { rpm as f64 } else { f64::INFINITY };
+    let avg_tok = (remaining_tokens as f64 / remaining_chunks as f64).max(1.0);
+    let tpm_cpm = if tpm > 0 {
+        (tpm as f64 / avg_tok).max(0.25)
+    } else {
+        f64::INFINITY
+    };
+
+    let (active_cpm, active_label) = if tpm_cpm <= rpm_cpm && tpm_cpm < net_cpm {
+        let label = if tpm >= 1_000 {
+            format!("{}k TPM", tpm / 1_000)
+        } else {
+            format!("{tpm} TPM")
+        };
+        (tpm_cpm, label)
+    } else if rpm_cpm < net_cpm {
+        (rpm_cpm, format!("{rpm} RPM"))
+    } else {
+        (net_cpm, "API speed".to_string())
+    };
+
+    let active_secs = |n: usize| -> u64 {
+        if n == 0 {
+            0
+        } else {
+            ((n as f64 / active_cpm.max(0.25)) * 60.0).ceil().max(1.0) as u64
+        }
+    };
+
+    let pause_wait = resume_at
+        .map(|r| r.saturating_sub(now_unix).max(0) as u64)
+        .unwrap_or(0);
+
+    if rpd > 0 {
+        let today_rem = rpd.saturating_sub(daily_calls_count);
+        if remaining_chunks <= today_rem {
+            return (pause_wait.saturating_add(active_secs(remaining_chunks)), active_label);
+        }
+        let after_today = remaining_chunks - today_rem;
+        let next_mid_wait = next_pacific_midnight_unix(now_unix)
+            .saturating_sub(now_unix)
+            .max(1) as u64;
+        let first_reset_wait = next_mid_wait.max(pause_wait);
+        let full_extra_days = (after_today - 1) / rpd;
+        let last_day_chunks = after_today - full_extra_days * rpd;
+        let total = first_reset_wait
+            .saturating_add((full_extra_days as u64).saturating_mul(86_400))
+            .saturating_add(active_secs(last_day_chunks));
+        return (total, format!("{rpd} RPD"));
+    }
+
+    (
+        pause_wait.saturating_add(active_secs(remaining_chunks)),
+        active_label,
+    )
+}
+
+/// Raw filesystem inventory for one watched folder (cached across fast daemon polls).
+#[derive(Debug, Clone)]
+pub struct ScannedRootItem {
+    pub abs_path: PathBuf,
+    pub rel_path: String,
+    pub indexed: bool,
+    pub indexed_chunks: usize,
+    pub est_chunks: usize,
+    pub est_tokens: u64,
+}
+
+/// Cached per-root file scan snapshot.
+#[derive(Debug, Clone)]
+pub struct ScannedRootInventory {
+    pub path: String,
+    pub items: Vec<ScannedRootItem>,
+}
+
+/// Scans all watched folders using metadata-only walks and compares against SQLite `files`.
+pub fn scan_watched_inventories(
+    db_path: &Path,
+    watch_roots: &[WatchRootConfig],
+) -> Vec<ScannedRootInventory> {
+    if watch_roots.is_empty() {
+        return Vec::new();
+    }
+    let indexed_map: HashMap<String, (u64, i64, usize)> = if db_path.exists() {
+        Db::open_existing(db_path, None, None)
+            .ok()
+            .and_then(|db| db.indexed_file_snapshots().ok())
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    let mut out = Vec::with_capacity(watch_roots.len());
+    for root_cfg in watch_roots {
+        let walk_opts = WalkOptions {
+            allowed_kinds: root_cfg.kinds.iter().copied().collect(),
+            max_file_bytes: root_cfg.max_file_bytes,
+            max_media_bytes: root_cfg.max_media_bytes,
+            no_ignore: root_cfg.no_ignore,
+            hidden: root_cfg.hidden,
+            include_secrets: root_cfg.include_secrets,
+            active_db_path: Some(db_path.to_path_buf()),
+        };
+        let Ok(walked) = walk_root(Path::new(&root_cfg.path), &walk_opts) else {
+            out.push(ScannedRootInventory {
+                path: root_cfg.path.clone(),
+                items: Vec::new(),
+            });
+            continue;
+        };
+
+        let mut items = Vec::with_capacity(walked.files.len());
+        for f in walked.files {
+            let abs_s = f.abs_path.to_string_lossy().into_owned();
+            if let Some(&(sz, mtime, ch_cnt)) = indexed_map.get(&abs_s)
+                && sz == f.size_bytes
+                && mtime == f.mtime_ns
+            {
+                items.push(ScannedRootItem {
+                    abs_path: f.abs_path,
+                    rel_path: f.rel_path,
+                    indexed: true,
+                    indexed_chunks: ch_cnt.max(1),
+                    est_chunks: ch_cnt.max(1),
+                    est_tokens: 0,
+                });
+            } else {
+                let (est_chunks, est_tokens) =
+                    estimate_file_chunks_and_tokens(f.kind, f.size_bytes, root_cfg);
+                items.push(ScannedRootItem {
+                    abs_path: f.abs_path,
+                    rel_path: f.rel_path,
+                    indexed: false,
+                    indexed_chunks: 0,
+                    est_chunks,
+                    est_tokens,
+                });
+            }
+        }
+        out.push(ScannedRootInventory {
+            path: root_cfg.path.clone(),
+            items,
+        });
+    }
+    out
+}
+
+/// Evaluates live per-folder and overall indexing progress + quota-aware ETA from scanned inventories.
+pub fn evaluate_indexing_progress(
+    inventories: &[ScannedRootInventory],
+    daemon: &DaemonStatusReport,
+    now_unix: i64,
+) -> IndexingProgressReport {
+    if inventories.is_empty() {
+        return IndexingProgressReport {
+            limited_by: "idle".to_string(),
+            ..Default::default()
+        };
+    }
+
+    let cur_file = daemon.current_file.as_deref();
+    let cur_done = daemon.current_chunk.unwrap_or(0);
+    let cur_tot = daemon.current_file_chunks.unwrap_or(0);
+
+    let mut roots = Vec::with_capacity(inventories.len());
+    let mut seen_abs: HashSet<PathBuf> = HashSet::new();
+    let mut agg_total_files = 0usize;
+    let mut agg_indexed_files = 0usize;
+    let mut agg_completed_chunks = 0usize;
+    let mut agg_remaining_chunks = 0usize;
+    let mut agg_remaining_tokens = 0u64;
+    let mut matched_current_file = false;
+
+    for inv in inventories {
+        let mut r_total_files = 0usize;
+        let mut r_indexed_files = 0usize;
+        let mut r_completed_chunks = 0usize;
+        let mut r_remaining_chunks = 0usize;
+        let mut r_remaining_tokens = 0u64;
+
+        for item in &inv.items {
+            r_total_files += 1;
+            let (is_done, comp_ch, rem_ch, rem_tok) = if item.indexed {
+                (true, item.indexed_chunks, 0usize, 0u64)
+            } else if cur_file == Some(item.rel_path.as_str()) && cur_tot > 0 {
+                matched_current_file = true;
+                let done = cur_done.min(cur_tot);
+                let rem = cur_tot.saturating_sub(done);
+                let tok = if cur_tot > 0 {
+                    item.est_tokens.saturating_mul(rem as u64) / cur_tot as u64
+                } else {
+                    0
+                };
+                (false, done, rem, tok)
+            } else {
+                (false, 0usize, item.est_chunks, item.est_tokens)
+            };
+
+            if is_done {
+                r_indexed_files += 1;
+            }
+            r_completed_chunks = r_completed_chunks.saturating_add(comp_ch);
+            r_remaining_chunks = r_remaining_chunks.saturating_add(rem_ch);
+            r_remaining_tokens = r_remaining_tokens.saturating_add(rem_tok);
+
+            if seen_abs.insert(item.abs_path.clone()) {
+                agg_total_files += 1;
+                if is_done {
+                    agg_indexed_files += 1;
+                }
+                agg_completed_chunks = agg_completed_chunks.saturating_add(comp_ch);
+                agg_remaining_chunks = agg_remaining_chunks.saturating_add(rem_ch);
+                agg_remaining_tokens = agg_remaining_tokens.saturating_add(rem_tok);
+            }
+        }
+
+        let r_rem_files = r_total_files.saturating_sub(r_indexed_files);
+        let r_pct = compute_percent(
+            r_total_files,
+            r_indexed_files,
+            r_completed_chunks,
+            r_remaining_chunks,
+        );
+        let (r_eta, _) = estimate_completion_eta_secs(
+            r_remaining_chunks,
+            r_remaining_tokens,
+            daemon.rpm_limit,
+            daemon.tpm_limit,
+            daemon.rpd_limit,
+            daemon.concurrency,
+            daemon.daily_calls_count,
+            daemon.resume_at,
+            now_unix,
+        );
+        roots.push(WatchRootProgress {
+            path: inv.path.clone(),
+            total_files: r_total_files,
+            indexed_files: r_indexed_files,
+            remaining_files: r_rem_files,
+            completed_chunks: r_completed_chunks,
+            remaining_chunks: r_remaining_chunks,
+            estimated_remaining_tokens: r_remaining_tokens,
+            eta_secs: r_eta,
+            percent: r_pct,
+        });
+    }
+
+    // If daemon stopped mid-file (so `current_file` is empty) but cached pending chunks exist,
+    // still credit those cached chunks so progress never drops backwards on restart.
+    if !matched_current_file && daemon.pending_cached_chunks > 0 && agg_remaining_chunks > 0 {
+        let credit = daemon.pending_cached_chunks.min(agg_remaining_chunks);
+        let orig_rem = agg_remaining_chunks;
+        agg_completed_chunks = agg_completed_chunks.saturating_add(credit);
+        agg_remaining_chunks = agg_remaining_chunks.saturating_sub(credit);
+        agg_remaining_tokens =
+            agg_remaining_tokens.saturating_mul(agg_remaining_chunks as u64) / orig_rem as u64;
+        if roots.len() == 1 {
+            let r = &mut roots[0];
+            let rc = daemon.pending_cached_chunks.min(r.remaining_chunks);
+            let or = r.remaining_chunks.max(1);
+            r.completed_chunks = r.completed_chunks.saturating_add(rc);
+            r.remaining_chunks = r.remaining_chunks.saturating_sub(rc);
+            r.estimated_remaining_tokens =
+                r.estimated_remaining_tokens.saturating_mul(r.remaining_chunks as u64) / or as u64;
+            r.percent = compute_percent(
+                r.total_files,
+                r.indexed_files,
+                r.completed_chunks,
+                r.remaining_chunks,
+            );
+            let (eta, _) = estimate_completion_eta_secs(
+                r.remaining_chunks,
+                r.estimated_remaining_tokens,
+                daemon.rpm_limit,
+                daemon.tpm_limit,
+                daemon.rpd_limit,
+                daemon.concurrency,
+                daemon.daily_calls_count,
+                daemon.resume_at,
+                now_unix,
+            );
+            r.eta_secs = eta;
+        }
+    }
+
+    let agg_rem_files = agg_total_files.saturating_sub(agg_indexed_files);
+    let agg_pct = compute_percent(
+        agg_total_files,
+        agg_indexed_files,
+        agg_completed_chunks,
+        agg_remaining_chunks,
+    );
+    let (agg_eta, limited_by) = estimate_completion_eta_secs(
+        agg_remaining_chunks,
+        agg_remaining_tokens,
+        daemon.rpm_limit,
+        daemon.tpm_limit,
+        daemon.rpd_limit,
+        daemon.concurrency,
+        daemon.daily_calls_count,
+        daemon.resume_at,
+        now_unix,
+    );
+
+    IndexingProgressReport {
+        roots,
+        total_files: agg_total_files,
+        indexed_files: agg_indexed_files,
+        remaining_files: agg_rem_files,
+        completed_chunks: agg_completed_chunks,
+        remaining_chunks: agg_remaining_chunks,
+        estimated_remaining_tokens: agg_remaining_tokens,
+        eta_secs: agg_eta,
+        percent: agg_pct,
+        limited_by,
+    }
+}
+
+fn compute_percent(
+    total_files: usize,
+    indexed_files: usize,
+    completed_chunks: usize,
+    remaining_chunks: usize,
+) -> f32 {
+    if total_files == 0 || (indexed_files >= total_files && remaining_chunks == 0) {
+        return 100.0;
+    }
+    let total_chunks = completed_chunks.saturating_add(remaining_chunks);
+    let raw = if total_chunks > 0 {
+        (completed_chunks as f32 * 100.0) / total_chunks as f32
+    } else {
+        (indexed_files as f32 * 100.0) / total_files as f32
+    };
+    raw.clamp(0.0, 99.9)
+}
+
+/// One-shot computation of watched-folder indexing progress & ETA (used by CLI `daemon status`).
+pub fn compute_indexing_progress(
+    db_path: &Path,
+    daemon: &DaemonStatusReport,
+) -> IndexingProgressReport {
+    let inv = scan_watched_inventories(db_path, &daemon.watch_roots);
+    evaluate_indexing_progress(&inv, daemon, unix_now_secs())
+}
+
 /// Prints the last `lines` from `log_path`, optionally tailing live until Ctrl-C.
 pub async fn tail_logs(log_path: &Path, lines: usize, follow: bool) -> Result<()> {
     if !log_path.exists() {
@@ -1122,5 +1537,70 @@ mod tests {
         assert!(st2.stale_pid);
         assert_eq!(st2.pid, None);
         assert_eq!(st2.state, "stopped_unexpectedly");
+    }
+
+    #[test]
+    fn quota_aware_eta_handles_daily_rpd_rollover_and_unlimited() {
+        let now = 1_765_530_000i64;
+        // 0 remaining -> complete
+        let (eta0, by0) = estimate_completion_eta_secs(0, 0, 90, 27_000, 950, 4, 0, None, now);
+        assert_eq!(eta0, 0);
+        assert_eq!(by0, "complete");
+
+        // Fits in today's remaining RPD, TPM-bound (27k TPM, 100 chunks * 900 tok = 90k tok -> ~200s)
+        let (eta_today, by_today) =
+            estimate_completion_eta_secs(100, 90_000, 90, 27_000, 950, 4, 200, None, now);
+        assert!((180..=240).contains(&eta_today), "got {eta_today}s");
+        assert_eq!(by_today, "27k TPM");
+
+        // Daily cap exhausted (950/950) with 2,000 chunks left -> > 2 days at 950 RPD
+        let (eta_days, by_days) =
+            estimate_completion_eta_secs(2_000, 1_000_000, 90, 27_000, 950, 4, 950, None, now);
+        assert!(eta_days > 2 * 86_400, "expected >2 days, got {eta_days}s");
+        assert_eq!(by_days, "950 RPD");
+
+        // Unlimited (0/0/0) -> finishes in minutes, not days
+        let (eta_unlim, by_unlim) =
+            estimate_completion_eta_secs(2_000, 1_000_000, 0, 0, 0, 4, 950, None, now);
+        assert!(eta_unlim < 3_600, "expected <1h unlimited, got {eta_unlim}s");
+        assert_eq!(by_unlim, "API speed");
+    }
+
+    #[test]
+    fn evaluates_partial_current_file_progress_accurately() {
+        let inv = vec![ScannedRootInventory {
+            path: "/docs".into(),
+            items: vec![
+                ScannedRootItem {
+                    abs_path: PathBuf::from("/docs/done.md"),
+                    rel_path: "done.md".into(),
+                    indexed: true,
+                    indexed_chunks: 10,
+                    est_chunks: 10,
+                    est_tokens: 0,
+                },
+                ScannedRootItem {
+                    abs_path: PathBuf::from("/docs/big.csv"),
+                    rel_path: "big.csv".into(),
+                    indexed: false,
+                    indexed_chunks: 0,
+                    est_chunks: 100,
+                    est_tokens: 80_000,
+                },
+            ],
+        }];
+        let mut daemon = daemon_status(Path::new("/nonexistent/idx.db"), None, None).unwrap();
+        daemon.current_file = Some("big.csv".into());
+        daemon.current_chunk = Some(40);
+        daemon.current_file_chunks = Some(100);
+        daemon.rpd_limit = 0;
+
+        let report = evaluate_indexing_progress(&inv, &daemon, 1_765_530_000);
+        assert_eq!(report.total_files, 2);
+        assert_eq!(report.indexed_files, 1);
+        assert_eq!(report.completed_chunks, 50); // 10 done + 40 partial
+        assert_eq!(report.remaining_chunks, 60);
+        assert!((report.percent - (50.0 * 100.0 / 110.0)).abs() < 0.2);
+        assert!(report.eta_secs > 0);
     }
 }

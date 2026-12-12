@@ -34,8 +34,9 @@ use crate::config::resolve_api_key;
 use crate::db::Db;
 use crate::desktop::{
     AppSnapshot, AppTab, DaemonControl, MediaAttachment, add_watch_folder, clear_api_key,
-    copy_to_clipboard, load_snapshot_with_logs, open_existing_parent_folder, open_existing_path,
-    remove_watch_folder, run_daemon_control, save_api_key, save_pacing_settings, trigger_rescan,
+    copy_to_clipboard, invalidate_progress_cache, load_snapshot_light, load_snapshot_with_logs,
+    open_existing_parent_folder, open_existing_path, remove_watch_folder, run_daemon_control,
+    save_api_key, save_pacing_settings, trigger_rescan,
 };
 use crate::error::Result;
 use crate::gemini::GeminiClient;
@@ -243,14 +244,7 @@ pub fn run_tui(
     let mut db = Db::open_existing(db_path, req_model, req_dim).ok();
     let mut state = TuiState::new(initial_tab, mode, initial_query);
 
-    if let Ok(snap) = load_snapshot_with_logs(
-        db_path,
-        config_path,
-        req_model,
-        req_dim,
-        flag_api_key,
-        LOG_TAIL_LINES,
-    ) {
+    if let Ok(snap) = load_snapshot_light(db_path, config_path, req_model, req_dim) {
         state.apply_snapshot(snap);
     }
 
@@ -288,6 +282,8 @@ pub fn run_tui(
             flag_api_key.map(str::to_string),
         );
     };
+    // Kick off full progress + ETA scan immediately off the UI thread so frame 0 renders in <5ms.
+    trigger_snapshot(&tx, &mut snap_in_flight, &mut last_snap);
 
     loop {
         // Drain background worker messages
@@ -385,7 +381,7 @@ pub fn run_tui(
             }
         }
 
-        let timeout = if state.visual_loading_key.is_some() {
+        let timeout = if state.visual_loading_key.is_some() || snap_in_flight {
             Duration::from_millis(40)
         } else if state.busy {
             Duration::from_millis(80)
@@ -491,6 +487,7 @@ pub fn run_tui(
                     }
                 }
                 TuiAction::RefreshSnapshot => {
+                    invalidate_progress_cache();
                     trigger_snapshot(&tx, &mut snap_in_flight, &mut last_snap);
                 }
                 TuiAction::AddWatchFolder(folder) => {
@@ -563,7 +560,8 @@ mod tests {
 
     use crate::tui::state::{ClickTarget, Modal, PathPickerKind};
     use crate::types::{
-        DaemonStatusReport, FileKind, KeySource, RootStatus, StatusReport, WatchRootConfig,
+        DaemonStatusReport, FileKind, IndexingProgressReport, KeySource, RootStatus, StatusReport,
+        WatchRootConfig, WatchRootProgress,
     };
 
     fn sample_snapshot() -> AppSnapshot {
@@ -641,6 +639,28 @@ mod tests {
                     prune: true,
                     added_at: 1_700_000_000,
                 }],
+            },
+            progress: IndexingProgressReport {
+                roots: vec![WatchRootProgress {
+                    path: "/tmp/docs".into(),
+                    total_files: 20,
+                    indexed_files: 16,
+                    remaining_files: 4,
+                    completed_chunks: 52,
+                    remaining_chunks: 48,
+                    estimated_remaining_tokens: 30_000,
+                    eta_secs: 720,
+                    percent: 52.0,
+                }],
+                total_files: 20,
+                indexed_files: 16,
+                remaining_files: 4,
+                completed_chunks: 52,
+                remaining_chunks: 48,
+                estimated_remaining_tokens: 30_000,
+                eta_secs: 720,
+                percent: 52.0,
+                limited_by: "27k TPM".into(),
             },
             log_lines: vec![
                 "2026-12-12T10:00:00Z daemon started pid=4242".into(),

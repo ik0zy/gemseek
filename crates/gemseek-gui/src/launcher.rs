@@ -20,7 +20,7 @@ use gpui::{
 };
 
 use crate::state::{
-    AppSnapshot, MediaAttachment, ensure_visual_thumbnail, launch_full_app, load_snapshot,
+    AppSnapshot, MediaAttachment, ensure_visual_thumbnail, launch_full_app, load_snapshot_light,
     open_existing_parent_folder, open_existing_path, preview_text_for_hit,
 };
 use crate::text_input::{InputEdit, TextBuffer};
@@ -74,7 +74,7 @@ impl LauncherView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        let snapshot = load_snapshot(
+        let snapshot = load_snapshot_light(
             &db_path,
             &config_path,
             req_model.as_deref(),

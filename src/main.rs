@@ -20,11 +20,12 @@ use gemseek::config::{
     save_stored_api_key,
 };
 use gemseek::daemon::{
-    DaemonRunOverrides, DaemonRuntimeConfig, SpawnOutcome, daemon_status,
-    install_systemd_service, run_daemon_loop, spawn_background, stop_daemon, tail_logs,
-    uninstall_systemd_service,
+    DaemonRunOverrides, DaemonRuntimeConfig, SpawnOutcome, compute_indexing_progress,
+    daemon_status, install_systemd_service, run_daemon_loop, spawn_background, stop_daemon,
+    tail_logs, uninstall_systemd_service,
 };
 use gemseek::db::{Db, status_report_or_empty};
+use gemseek::desktop::format_eta_long;
 use gemseek::error::{GemseekError, Result};
 use gemseek::gemini::GeminiClient;
 use gemseek::ignore::WalkOptions;
@@ -1023,13 +1024,43 @@ fn print_daemon_status_human(r: &DaemonStatusReport) {
         println!("Last issue:     {err}");
     }
     if !r.watch_roots.is_empty() {
+        let prog = compute_indexing_progress(Path::new(&r.db_path), r);
+        let filled = ((prog.percent / 100.0 * 24.0).round() as usize).min(24);
+        let bar = format!("{}{}", "━".repeat(filled), "─".repeat(24 - filled));
+        let eta_str = if prog.remaining_chunks == 0 {
+            "Up to date".to_string()
+        } else {
+            format!(
+                "~{} remaining (at {})",
+                format_eta_long(prog.eta_secs),
+                prog.limited_by
+            )
+        };
+        println!();
+        println!(
+            "Folder progress: [{bar}] {:.1}% ({}/{} files, {} chunks left)",
+            prog.percent, prog.indexed_files, prog.total_files, prog.remaining_chunks
+        );
+        println!("Est. completion: {eta_str}");
         println!();
         println!("Watched roots ({}):", r.watch_roots.len());
         for w in &r.watch_roots {
-            println!(
-                "  - {} (pdf_pages={}, prune={}, hidden={})",
-                w.path, w.pdf_pages, w.prune, w.hidden
-            );
+            if let Some(rp) = prog.roots.iter().find(|p| p.path == w.path) {
+                let r_eta = if rp.remaining_chunks == 0 {
+                    "up to date".to_string()
+                } else {
+                    format!("~{} left", format_eta_long(rp.eta_secs))
+                };
+                println!(
+                    "  - {} — {:.1}% ({}/{} files, {r_eta})",
+                    w.path, rp.percent, rp.indexed_files, rp.total_files
+                );
+            } else {
+                println!(
+                    "  - {} (pdf_pages={}, prune={}, hidden={})",
+                    w.path, w.pdf_pages, w.prune, w.hidden
+                );
+            }
         }
     }
 }

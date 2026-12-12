@@ -27,7 +27,8 @@ use gpui::{
 use crate::launcher::is_previewable_image;
 use crate::state::{
     AppSnapshot, AppTab, DaemonControl, MediaAttachment, PacingUpdate, add_watch_folder,
-    clear_api_key, ensure_visual_thumbnail, format_relative_age, key_source_label, load_snapshot,
+    clear_api_key, ensure_visual_thumbnail, format_eta_long, format_relative_age,
+    invalidate_progress_cache, key_source_label, load_snapshot, load_snapshot_light,
     open_existing_parent_folder, open_existing_path, preview_text_for_hit, remove_watch_folder,
     run_daemon_control, save_api_key, save_pacing_settings, trigger_rescan,
 };
@@ -115,7 +116,7 @@ impl WorkspaceView {
         window.focus(&focus_handle, cx);
 
         let snapshot =
-            load_snapshot(&db_path, &config_path, req_model.as_deref(), req_dim).ok();
+            load_snapshot_light(&db_path, &config_path, req_model.as_deref(), req_dim).ok();
         let (rpm, tpm, rpd, interval, conc) = match &snapshot {
             Some(s) => (
                 s.daemon.rpm_limit.to_string(),
@@ -133,7 +134,7 @@ impl WorkspaceView {
             ),
         };
 
-        Self {
+        let mut view = Self {
             db_path,
             config_path,
             req_model,
@@ -172,7 +173,10 @@ impl WorkspaceView {
             logs_follow: true,
             banner: None,
             poll_generation: 0,
-        }
+        };
+        // Populate full folder progress & ETA off the UI thread immediately after opening.
+        view.refresh_snapshot(cx);
+        view
     }
 
     fn set_banner(&mut self, msg: impl Into<String>, is_err: bool) {
@@ -1061,21 +1065,97 @@ impl WorkspaceView {
                 )
         };
 
-        let (rpd_ratio, rpd_text, db_text, files_text) = match &self.snapshot {
+        let (rpd_ratio, rpd_text, db_text, files_text, folder_prog) = match &self.snapshot {
             Some(s) => {
                 let lim = s.daemon.rpd_limit.max(1) as f32;
                 let ratio = (s.daemon.daily_calls_count as f32 / lim).min(1.0);
                 let files: usize = s.status.files_by_kind.values().sum();
                 let files_lbl = if files == 1 { "file" } else { "files" };
+                let fp = if !s.daemon.watch_roots.is_empty() && !s.progress.limited_by.is_empty() {
+                    let p = &s.progress;
+                    let done = p.remaining_chunks == 0;
+                    let lbl = if done {
+                        "100% · synced".to_string()
+                    } else {
+                        format!("{:.0}% · ~{}", p.percent, format_eta_long(p.eta_secs))
+                    };
+                    Some((p.percent / 100.0, lbl, done))
+                } else {
+                    None
+                };
                 (
                     ratio,
                     format!("{}/{} RPD", s.daemon.daily_calls_count, s.daemon.rpd_limit),
                     format_bytes(s.status.db_size_bytes),
                     format!("{files} indexed {files_lbl}"),
+                    fp,
                 )
             }
-            None => (0.0, "0/950 RPD".into(), "0 B".into(), "0 files".into()),
+            None => (
+                0.0,
+                "0/950 RPD".into(),
+                "0 B".into(),
+                "0 files".into(),
+                None,
+            ),
         };
+
+        let mut sidebar_footer = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .pt(px(10.0))
+            .border_t_1()
+            .border_color(c(BORDER));
+
+        if let Some((ratio, lbl, done)) = folder_prog {
+            sidebar_footer = sidebar_footer
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .text_size(px(11.0))
+                        .text_color(c(TEXT_SECONDARY))
+                        .child("Folders")
+                        .child(
+                            div()
+                                .text_color(if done { c(STATUS_OK) } else { c(ACCENT) })
+                                .child(lbl),
+                        ),
+                )
+                .child(progress_bar(ratio, if done { STATUS_OK } else { ACCENT }));
+        }
+
+        sidebar_footer = sidebar_footer
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .text_size(px(11.0))
+                    .text_color(c(TEXT_SECONDARY))
+                    .child("Daily Quota")
+                    .child(rpd_text),
+            )
+            .child(progress_bar(
+                rpd_ratio,
+                if rpd_ratio >= 0.95 {
+                    STATUS_WARN
+                } else {
+                    ACCENT
+                },
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .text_size(px(11.0))
+                    .text_color(c(TEXT_MUTED))
+                    .child(files_text)
+                    .child(db_text),
+            );
 
         div()
             .w(px(188.0))
@@ -1096,43 +1176,7 @@ impl WorkspaceView {
                     .child(nav_item("nav-daemon", "^3", "Daemon & Usage", AppTab::Daemon))
                     .child(nav_item("nav-settings", "^4", "Settings", AppTab::Settings)),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .pt(px(10.0))
-                    .border_t_1()
-                    .border_color(c(BORDER))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_between()
-                            .text_size(px(11.0))
-                            .text_color(c(TEXT_SECONDARY))
-                            .child("Daily Quota")
-                            .child(rpd_text),
-                    )
-                    .child(progress_bar(
-                        rpd_ratio,
-                        if rpd_ratio >= 0.95 {
-                            STATUS_WARN
-                        } else {
-                            ACCENT
-                        },
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_between()
-                            .text_size(px(11.0))
-                            .text_color(c(TEXT_MUTED))
-                            .child(files_text)
-                            .child(db_text),
-                    ),
-            )
+            .child(sidebar_footer)
             .into_any_element()
     }
 
@@ -1803,6 +1847,86 @@ impl WorkspaceView {
                 .into_any_element();
         };
 
+        // Overall watched-folders indexing progress & full-completion ETA card
+        if !snap.daemon.watch_roots.is_empty() {
+            let p = &snap.progress;
+            let scanning = p.limited_by.is_empty();
+            let done = !scanning && p.remaining_chunks == 0;
+            let bar_col = if scanning {
+                TEXT_MUTED
+            } else if done {
+                STATUS_OK
+            } else {
+                ACCENT
+            };
+            let eta_text = if scanning {
+                "Calculating ETA…".to_string()
+            } else if done {
+                "Up to date".to_string()
+            } else {
+                format!(
+                    "Est. ~{} remaining (at {})",
+                    format_eta_long(p.eta_secs),
+                    p.limited_by
+                )
+            };
+            let total_chunks = p.completed_chunks.saturating_add(p.remaining_chunks);
+            let files_line = if scanning {
+                "Scanning watched folders…".to_string()
+            } else {
+                format!(
+                    "{:.1}% · {} / {} files indexed",
+                    p.percent, p.indexed_files, p.total_files
+                )
+            };
+            let chunks_line = if scanning {
+                String::new()
+            } else {
+                format!(
+                    "{} / {} chunks ({} left)",
+                    p.completed_chunks, total_chunks, p.remaining_chunks
+                )
+            };
+            page = page.child(
+                div()
+                    .w_full()
+                    .p(px(16.0))
+                    .rounded(px(5.0))
+                    .bg(c(BG_SURFACE))
+                    .border_1()
+                    .border_color(c(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(section_heading("OVERALL FOLDER INDEXING PROGRESS"))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(bar_col))
+                                    .child(eta_text),
+                            ),
+                    )
+                    .child(progress_bar(p.percent / 100.0, bar_col))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .text_size(px(12.0))
+                            .text_color(c(TEXT_SECONDARY))
+                            .child(files_line)
+                            .child(div().text_color(c(TEXT_MUTED)).child(chunks_line)),
+                    ),
+            );
+        }
+
         // Watched roots list
         let mut watch_box = div()
             .flex()
@@ -1825,76 +1949,103 @@ impl WorkspaceView {
         } else {
             for (idx, root) in snap.daemon.watch_roots.iter().enumerate() {
                 let path_for_remove = root.path.clone();
-                let indexed_under: usize = snap
-                    .status
-                    .roots
-                    .iter()
-                    .filter(|r| {
-                        r.path == root.path || r.path.starts_with(&format!("{}/", root.path))
-                    })
-                    .map(|r| r.file_count)
-                    .sum();
-                let idx_lbl = if indexed_under == 1 { "file" } else { "files" };
-                watch_box = watch_box.child(
-                    div()
-                        .w_full()
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .rounded(px(5.0))
-                        .bg(c(BG_SURFACE))
-                        .border_1()
-                        .border_color(c(BORDER))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .min_w_0()
-                                .flex_1()
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .text_color(c(TEXT_PRIMARY))
-                                        .truncate()
-                                        .child(root.path.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(c(TEXT_MUTED))
-                                        .child(format!(
-                                            "{indexed_under} {idx_lbl} indexed · pdf={}p · audio={}s · video={}s · prune={}",
-                                            root.pdf_pages,
-                                            root.audio_secs,
-                                            root.video_secs,
-                                            root.prune
-                                        )),
-                                ),
+                let root_prog = snap.progress.roots.iter().find(|p| p.path == root.path);
+                let mut card = div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(5.0))
+                    .bg(c(BG_SURFACE))
+                    .border_1()
+                    .border_color(c(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(c(TEXT_PRIMARY))
+                                            .truncate()
+                                            .child(root.path.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(c(TEXT_MUTED))
+                                            .child(format!(
+                                                "pdf={}p · audio={}s · video={}s · prune={}",
+                                                root.pdf_pages,
+                                                root.audio_secs,
+                                                root.video_secs,
+                                                root.prune
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("btn-rm-folder", idx))
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(c(BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(c(BORDER_STRONG))
+                                    .hover(|s| s.bg(c(BG_HOVER)))
+                                    .text_size(px(11.5))
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_folder(path_for_remove.clone(), cx);
+                                    }))
+                                    .child("Remove"),
+                            ),
+                    );
+
+                if let Some(rp) = root_prog {
+                    let done = rp.remaining_chunks == 0;
+                    let col = if done { STATUS_OK } else { ACCENT };
+                    let eta_lbl = if done {
+                        "Up to date".to_string()
+                    } else {
+                        format!(
+                            "~{} left · {} chunks remaining",
+                            format_eta_long(rp.eta_secs),
+                            rp.remaining_chunks
                         )
-                        .child(
-                            div()
-                                .id(("btn-rm-folder", idx))
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(px(4.0))
-                                .bg(c(BG_ELEVATED))
-                                .border_1()
-                                .border_color(c(BORDER_STRONG))
-                                .hover(|s| s.bg(c(BG_HOVER)))
-                                .text_size(px(11.5))
-                                .text_color(c(TEXT_SECONDARY))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_folder(path_for_remove.clone(), cx);
-                                }))
-                                .child("Remove"),
-                        ),
-                );
+                    };
+                    card = card.child(progress_bar(rp.percent / 100.0, col)).child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .text_size(px(11.0))
+                            .child(
+                                div()
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .child(format!(
+                                        "{:.1}% · {}/{} files",
+                                        rp.percent, rp.indexed_files, rp.total_files
+                                    )),
+                            )
+                            .child(div().text_color(c(col)).child(eta_lbl)),
+                    );
+                }
+
+                watch_box = watch_box.child(card);
             }
         }
         page = page.child(watch_box);
@@ -2154,6 +2305,7 @@ impl WorkspaceView {
                                 .text_color(c(TEXT_SECONDARY))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    invalidate_progress_cache();
                                     this.refresh_snapshot(cx);
                                 }))
                                 .child("Refresh"),
@@ -2209,6 +2361,40 @@ impl WorkspaceView {
                     ACCENT
                 },
             ));
+
+        if !d.watch_roots.is_empty() && !snap.progress.limited_by.is_empty() {
+            let p = &snap.progress;
+            let done = p.remaining_chunks == 0;
+            let col = if done { STATUS_OK } else { ACCENT };
+            let eta_s = if done {
+                "Up to date".to_string()
+            } else {
+                format!("Est. ~{} ({})", format_eta_long(p.eta_secs), p.limited_by)
+            };
+            metrics = metrics
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .text_size(px(12.0))
+                        .child(
+                            div()
+                                .text_color(c(TEXT_PRIMARY))
+                                .child(format!(
+                                    "All Watched Folders: {:.1}% ({}/{} files · {} chunks left)",
+                                    p.percent, p.indexed_files, p.total_files, p.remaining_chunks
+                                )),
+                        )
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c(col))
+                                .child(eta_s),
+                        ),
+                )
+                .child(progress_bar(p.percent / 100.0, col));
+        }
 
         if let Some(file) = &d.current_file {
             let (cur, tot) = (

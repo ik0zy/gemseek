@@ -12,8 +12,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::desktop::{
-    AppTab, format_bytes, format_eta, format_relative_age, key_source_label, kind_filter_label,
-    mode_label, score_label,
+    AppTab, format_bytes, format_eta, format_eta_long, format_relative_age, key_source_label,
+    kind_filter_label, mode_label, score_label,
 };
 use crate::tui::input::TextInput;
 use crate::tui::preview::supports_visual_preview;
@@ -843,38 +843,56 @@ fn draw_preview_text_body(frame: &mut Frame, area: Rect, state: &TuiState) {
 
 fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut HitMap) {
     hitmap.folders_area = area;
-    let margin_y = if area.height <= 20 { 0 } else { 1 };
-    let inner = area.inner(Margin::new(2, margin_y));
+    let compact_h = area.height <= 20;
+    let inner = area.inner(Margin::new(2, if compact_h { 0 } else { 1 }));
     if inner.width < 20 || inner.height < 8 {
         return;
     }
 
+    let has_progress = state
+        .snapshot
+        .as_ref()
+        .is_some_and(|s| !s.daemon.watch_roots.is_empty());
+
+    let hdr_h = if compact_h { 1 } else { 2 };
+    let prog_h = if has_progress { 2 } else { 0 };
     let rows = Layout::vertical([
-        Constraint::Length(2), // header + action buttons
-        Constraint::Min(6),    // main grid
-        Constraint::Length(1), // DB footer summary
+        Constraint::Length(hdr_h),  // header + action buttons
+        Constraint::Length(prog_h), // overall folder indexing progress + ETA
+        Constraint::Min(6),         // watched folders + modalities grid
+        Constraint::Length(1),      // DB footer summary
     ])
     .split(inner);
 
     // Split header horizontally so buttons never overlap title
     let hdr_btns_w = 37u16.min(rows[0].width.saturating_sub(16));
     let hdr = Layout::horizontal([Constraint::Min(14), Constraint::Length(hdr_btns_w)]).split(rows[0]);
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(Span::styled(
+    if compact_h {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
                 "Folders & Index",
                 Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
             )),
-            Line::from(Span::styled(
-                truncate_chars(
-                    "Managed daemon watch roots and indexed files by modality.",
-                    rows[0].width as usize,
-                ),
-                Style::default().fg(MUTED),
-            )),
-        ]),
-        rows[0],
-    );
+            hdr[0],
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    "Folders & Index",
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    truncate_chars(
+                        "Managed daemon watch roots, completion ETA, and indexed modalities.",
+                        rows[0].width as usize,
+                    ),
+                    Style::default().fg(MUTED),
+                )),
+            ]),
+            rows[0],
+        );
+    }
 
     let mut rx = hdr[1].right();
     for (lbl, prim, tgt) in [
@@ -893,22 +911,82 @@ fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mu
     let Some(snap) = &state.snapshot else {
         frame.render_widget(
             Paragraph::new(Span::styled("Loading index status…", Style::default().fg(MUTED))),
-            rows[1],
+            rows[2],
         );
         return;
     };
 
+    // Overall selected folders progress bar + full-completion ETA
+    if has_progress && rows[1].height >= 2 {
+        let p = &snap.progress;
+        let scanning = p.limited_by.is_empty();
+        let done = !scanning && p.remaining_chunks == 0;
+        let bar_col = if scanning {
+            MUTED
+        } else if done {
+            STATUS_OK
+        } else {
+            ACCENT
+        };
+        let eta_text = if scanning {
+            "Calculating ETA…".to_string()
+        } else if done {
+            "Up to date".to_string()
+        } else {
+            format!("Est. ~{} ({})", format_eta_long(p.eta_secs), p.limited_by)
+        };
+        let eta_w = (eta_text.chars().count() as u16 + 1).min(rows[1].width / 2);
+        let top_line = Rect::new(rows[1].x, rows[1].y, rows[1].width, 1);
+        let top_cols =
+            Layout::horizontal([Constraint::Min(12), Constraint::Length(eta_w)]).split(top_line);
+        let left_summary = if scanning {
+            "Scanning watched folders…".to_string()
+        } else {
+            format!(
+                "Overall {:.1}% · {}/{} files · {} left",
+                p.percent,
+                p.indexed_files,
+                p.total_files,
+                plural(p.remaining_chunks, "chunk", "chunks")
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate_chars(&left_summary, top_cols[0].width as usize),
+                Style::default().fg(TEXT_2),
+            )),
+            top_cols[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate_chars(&eta_text, top_cols[1].width as usize),
+                Style::default().fg(bar_col).add_modifier(Modifier::BOLD),
+            ))
+            .alignment(Alignment::Right),
+            top_cols[1],
+        );
+
+        let bar_line = Rect::new(rows[1].x, rows[1].y + 1, rows[1].width, 1);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                wide_bar(p.percent / 100.0, rows[1].width as usize),
+                Style::default().fg(bar_col),
+            )),
+            bar_line,
+        );
+    }
+
     // Side-by-side on wide terminals; smart dynamic height when stacked so all 7 modalities stay visible at 80x24
-    let (roots_area, stats_area) = if rows[1].width >= 96 {
+    let (roots_area, stats_area) = if rows[2].width >= 96 {
         let cols = Layout::horizontal([Constraint::Percentage(54), Constraint::Percentage(46)])
             .spacing(2)
-            .split(rows[1]);
+            .split(rows[2]);
         (cols[0], cols[1])
     } else {
         let needed_roots_h = ((snap.daemon.watch_roots.len() as u16) * 2 + 2)
-            .clamp(4, rows[1].height.saturating_sub(10).max(4));
+            .clamp(4, rows[2].height.saturating_sub(9).max(4));
         let v = Layout::vertical([Constraint::Length(needed_roots_h), Constraint::Min(9)])
-            .split(rows[1]);
+            .split(rows[2]);
         (v[0], v[1])
     };
 
@@ -943,15 +1021,6 @@ fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mu
             let rm_w = 10u16;
             let text_w = roots_inner.width.saturating_sub(rm_w + 4);
 
-            // Count indexed files whose root matches or is under this watch root
-            let indexed_under: usize = snap
-                .status
-                .roots
-                .iter()
-                .filter(|r| r.path == root.path || r.path.starts_with(&format!("{}/", root.path)))
-                .map(|r| r.file_count)
-                .sum();
-
             let l1 = Line::from(vec![
                 Span::styled(if sel { "▎ " } else { "  " }, Style::default().fg(ACCENT).bg(bg)),
                 Span::styled(
@@ -963,19 +1032,46 @@ fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mu
                 ),
             ])
             .style(Style::default().bg(bg));
-            let sub = format!(
-                "  {} indexed · pdf={}p · audio={}s · video={}s · prune={}",
-                plural(indexed_under, "file", "files"),
-                root.pdf_pages,
-                root.audio_secs,
-                root.video_secs,
-                root.prune
-            );
-            let l2 = Line::from(Span::styled(
-                truncate_chars(&sub, roots_inner.width.saturating_sub(1) as usize),
-                Style::default().fg(MUTED).bg(bg),
-            ))
-            .style(Style::default().bg(bg));
+
+            let l2 = if let Some(rp) = snap.progress.roots.iter().find(|p| p.path == root.path) {
+                let done = rp.remaining_chunks == 0;
+                let bar_col = if done { STATUS_OK } else { ACCENT };
+                let r_eta = if done {
+                    "Up to date".to_string()
+                } else {
+                    format!("~{} left", format_eta_long(rp.eta_secs))
+                };
+                let bar_len = if roots_inner.width >= 56 { 12 } else { 8 };
+                let info = format!(
+                    " {:.1}% · {}/{} files · {r_eta}",
+                    rp.percent, rp.indexed_files, rp.total_files
+                );
+                Line::from(vec![
+                    Span::styled("  ", Style::default().bg(bg)),
+                    Span::styled(
+                        wide_bar(rp.percent / 100.0, bar_len),
+                        Style::default().fg(bar_col).bg(bg),
+                    ),
+                    Span::styled(
+                        truncate_chars(
+                            &info,
+                            roots_inner.width.saturating_sub(bar_len as u16 + 3) as usize,
+                        ),
+                        Style::default().fg(if done { STATUS_OK } else { TEXT_2 }).bg(bg),
+                    ),
+                ])
+                .style(Style::default().bg(bg))
+            } else {
+                let sub = format!(
+                    "  pdf={}p · audio={}s · video={}s · prune={}",
+                    root.pdf_pages, root.audio_secs, root.video_secs, root.prune
+                );
+                Line::from(Span::styled(
+                    truncate_chars(&sub, roots_inner.width.saturating_sub(1) as usize),
+                    Style::default().fg(MUTED).bg(bg),
+                ))
+                .style(Style::default().bg(bg))
+            };
 
             frame.render_widget(Paragraph::new(vec![l1, l2]).style(Style::default().bg(bg)), row_rect);
             hitmap.push(row_rect, ClickTarget::WatchRootRow(idx));
@@ -1100,10 +1196,10 @@ fn draw_folders_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mu
     );
     frame.render_widget(
         Paragraph::new(Span::styled(
-            truncate_chars(&db_summary, rows[2].width as usize),
+            truncate_chars(&db_summary, rows[3].width as usize),
             Style::default().fg(MUTED),
         )),
-        rows[2],
+        rows[3],
     );
 }
 
@@ -1129,8 +1225,12 @@ fn draw_daemon_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut
         .unwrap_or(0);
     let active_pause = d.resume_at.filter(|r| *r > now);
     let has_err = d.last_error.as_ref().is_some_and(|e| !e.trim().is_empty());
+    let has_folder_prog = !d.watch_roots.is_empty();
 
     let mut content_lines = 3u16; // RPD line + RPD bar + Session line
+    if has_folder_prog {
+        content_lines += 2;
+    }
     if d.current_file.is_some() {
         content_lines += 2;
     }
@@ -1140,7 +1240,7 @@ fn draw_daemon_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut
     if has_err {
         content_lines += 1;
     }
-    let metrics_h = (content_lines + 2).min(inner.height.saturating_sub(7));
+    let metrics_h = (content_lines + 2).min(inner.height.saturating_sub(6));
 
     let rows = Layout::vertical([
         Constraint::Length(2),         // header + buttons
@@ -1259,6 +1359,48 @@ fn draw_daemon_tab(frame: &mut Frame, area: Rect, state: &TuiState, hitmap: &mut
             Style::default().fg(rpd_col).bg(SURFACE),
         )),
     ];
+
+    if has_folder_prog {
+        let p = &snap.progress;
+        let scanning = p.limited_by.is_empty();
+        let done = !scanning && p.remaining_chunks == 0;
+        let col = if scanning {
+            MUTED
+        } else if done {
+            STATUS_OK
+        } else {
+            ACCENT
+        };
+        let eta_s = if scanning {
+            "Scanning…".to_string()
+        } else if done {
+            "Up to date".to_string()
+        } else {
+            format!("Est. ~{} ({})", format_eta_long(p.eta_secs), p.limited_by)
+        };
+        let left = if scanning {
+            " All Folders: scanning watched roots… ".to_string()
+        } else {
+            format!(
+                " All Folders: {:.1}% ({}/{} files · {} left) · ",
+                p.percent,
+                p.indexed_files,
+                p.total_files,
+                plural(p.remaining_chunks, "chunk", "chunks")
+            )
+        };
+        m_lines.push(Line::from(vec![
+            Span::styled(
+                truncate_chars(&left, max_line_w.saturating_sub(eta_s.chars().count())),
+                Style::default().fg(TEXT).bg(SURFACE),
+            ),
+            Span::styled(eta_s, Style::default().fg(col).bg(SURFACE).add_modifier(Modifier::BOLD)),
+        ]));
+        m_lines.push(Line::from(Span::styled(
+            format!(" {}", wide_bar(p.percent / 100.0, bar_w)),
+            Style::default().fg(col).bg(SURFACE),
+        )));
+    }
 
     if let Some(file) = &d.current_file {
         let cur = d.current_chunk.unwrap_or(0);

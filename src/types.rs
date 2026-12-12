@@ -398,6 +398,35 @@ pub struct DaemonStatusReport {
     pub watch_roots: Vec<WatchRootConfig>,
 }
 
+/// Indexing progress and quota-aware ETA for a single watched folder.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WatchRootProgress {
+    pub path: String,
+    pub total_files: usize,
+    pub indexed_files: usize,
+    pub remaining_files: usize,
+    pub completed_chunks: usize,
+    pub remaining_chunks: usize,
+    pub estimated_remaining_tokens: u64,
+    pub eta_secs: u64,
+    pub percent: f32,
+}
+
+/// Aggregate indexing progress and quota-aware full-completion ETA across all watched folders.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IndexingProgressReport {
+    pub roots: Vec<WatchRootProgress>,
+    pub total_files: usize,
+    pub indexed_files: usize,
+    pub remaining_files: usize,
+    pub completed_chunks: usize,
+    pub remaining_chunks: usize,
+    pub estimated_remaining_tokens: u64,
+    pub eta_secs: u64,
+    pub percent: f32,
+    pub limited_by: String,
+}
+
 /// Output of `gemseek remove`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoveReport {

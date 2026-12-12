@@ -6,7 +6,8 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
 
@@ -17,14 +18,16 @@ use crate::config::{
     mask_key, resolve_api_key, save_stored_api_key,
 };
 use crate::daemon::{
-    DaemonRuntimeConfig, daemon_status, install_systemd_service, spawn_background, stop_daemon,
+    DaemonRuntimeConfig, ScannedRootInventory, daemon_status, evaluate_indexing_progress,
+    install_systemd_service, scan_watched_inventories, spawn_background, stop_daemon,
     uninstall_systemd_service,
 };
 use crate::db::{Db, status_report_or_empty};
 use crate::ignore::classify_path;
-use crate::rate_limit::RateLimitConfig;
+use crate::rate_limit::{RateLimitConfig, unix_now_secs};
 use crate::types::{
-    DaemonStatusReport, FileKind, KeySource, SearchHit, SearchMode, StatusReport, WatchRootConfig,
+    DaemonStatusReport, FileKind, IndexingProgressReport, KeySource, SearchHit, SearchMode,
+    StatusReport, WatchRootConfig,
 };
 
 /// Top-level workspace sections shared by both TUI and desktop GUI.
@@ -101,13 +104,113 @@ impl MediaAttachment {
     }
 }
 
-/// Combined read-only snapshot of DB stats, daemon state, watched roots, and log tail.
+const PROGRESS_CACHE_TTL_SECS: u64 = 20;
+
+struct CachedWatchInventory {
+    db_path: PathBuf,
+    roots_sig: String,
+    scanned_at: Instant,
+    inventories: Vec<ScannedRootInventory>,
+}
+
+static PROGRESS_CACHE: OnceLock<Mutex<Option<CachedWatchInventory>>> = OnceLock::new();
+
+fn progress_cache() -> &'static Mutex<Option<CachedWatchInventory>> {
+    PROGRESS_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Clears the cached filesystem walk so the next snapshot immediately re-scans watched folders.
+pub fn invalidate_progress_cache() {
+    if let Ok(mut guard) = progress_cache().lock() {
+        *guard = None;
+    }
+}
+
+fn roots_signature(roots: &[WatchRootConfig]) -> String {
+    roots
+        .iter()
+        .map(|r| format!("{}:{}:{}", r.path, r.pdf_pages, r.added_at))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn compute_cached_progress(
+    db_path: &Path,
+    daemon: &DaemonStatusReport,
+) -> IndexingProgressReport {
+    if daemon.watch_roots.is_empty() {
+        return IndexingProgressReport {
+            limited_by: "idle".to_string(),
+            ..Default::default()
+        };
+    }
+    let sig = roots_signature(&daemon.watch_roots);
+    let cached_inv = progress_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard.as_ref().and_then(|entry| {
+                if entry.db_path == db_path
+                    && entry.roots_sig == sig
+                    && entry.scanned_at.elapsed() < Duration::from_secs(PROGRESS_CACHE_TTL_SECS)
+                {
+                    Some(entry.inventories.clone())
+                } else {
+                    None
+                }
+            })
+        });
+
+    let inventories = match cached_inv {
+        Some(inv) => inv,
+        None => {
+            let fresh = scan_watched_inventories(db_path, &daemon.watch_roots);
+            if let Ok(mut guard) = progress_cache().lock() {
+                *guard = Some(CachedWatchInventory {
+                    db_path: db_path.to_path_buf(),
+                    roots_sig: sig,
+                    scanned_at: Instant::now(),
+                    inventories: fresh.clone(),
+                });
+            }
+            fresh
+        }
+    };
+
+    evaluate_indexing_progress(&inventories, daemon, unix_now_secs())
+}
+
+/// Combined read-only snapshot of DB stats, daemon state, watched-folder progress, and log tail.
 #[derive(Debug, Clone)]
 pub struct AppSnapshot {
     pub status: StatusReport,
     pub daemon: DaemonStatusReport,
+    pub progress: IndexingProgressReport,
     pub log_lines: Vec<String>,
     pub systemd_installed: bool,
+}
+
+/// Fast snapshot without filesystem folder-progress scanning (for instant UI first-frame paint).
+pub fn load_snapshot_light(
+    db_path: &Path,
+    config_path: &Path,
+    req_model: Option<&str>,
+    req_dim: Option<usize>,
+) -> Result<AppSnapshot, String> {
+    let (maybe_key, key_source) = resolve_api_key(None, config_path);
+    let masked = maybe_key.as_deref().map(mask_key);
+    let status = status_report_or_empty(db_path, req_model, req_dim, key_source, masked)
+        .map_err(|e| e.to_string())?;
+    let daemon = daemon_status(db_path, req_model, req_dim).map_err(|e| e.to_string())?;
+    let log_lines = read_tail_lines(&daemon_log_path(db_path), 120);
+    let systemd_installed = systemd_unit_path().is_some_and(|p| p.exists());
+    Ok(AppSnapshot {
+        status,
+        daemon,
+        progress: IndexingProgressReport::default(),
+        log_lines,
+        systemd_installed,
+    })
 }
 
 pub fn load_snapshot(
@@ -132,11 +235,13 @@ pub fn load_snapshot_with_logs(
     let status = status_report_or_empty(db_path, req_model, req_dim, key_source, masked)
         .map_err(|e| e.to_string())?;
     let daemon = daemon_status(db_path, req_model, req_dim).map_err(|e| e.to_string())?;
+    let progress = compute_cached_progress(db_path, &daemon);
     let log_lines = read_tail_lines(&daemon_log_path(db_path), max_log_lines);
     let systemd_installed = systemd_unit_path().is_some_and(|p| p.exists());
     Ok(AppSnapshot {
         status,
         daemon,
+        progress,
         log_lines,
         systemd_installed,
     })
@@ -202,6 +307,7 @@ pub fn add_watch_folder(
     };
     db.upsert_watch_root(&cfg).map_err(|e| e.to_string())?;
     let _ = db.set_daemon_state("rescan_requested", "1");
+    invalidate_progress_cache();
     Ok(format!("Watching {}", cfg.path))
 }
 
@@ -215,6 +321,7 @@ pub fn remove_watch_folder(
     let removed = db
         .remove_watch_roots(&[PathBuf::from(folder)], false)
         .map_err(|e| e.to_string())?;
+    invalidate_progress_cache();
     Ok(format!("Removed {removed} watched folder"))
 }
 
@@ -226,6 +333,7 @@ pub fn trigger_rescan(
     let db = Db::open_existing(db_path, req_model, req_dim).map_err(|e| e.to_string())?;
     db.set_daemon_state("rescan_requested", "1")
         .map_err(|e| e.to_string())?;
+    invalidate_progress_cache();
     Ok("Rescan requested".into())
 }
 
@@ -920,6 +1028,33 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Human-readable multi-day completion ETA (`Up to date`, `42s`, `4m 12s`, `18m`, `4h 12m`, `3d 18h`).
+pub fn format_eta_long(secs: u64) -> String {
+    if secs == 0 {
+        return "Up to date".to_string();
+    }
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3600;
+    let mins = (secs % 3600) / 60;
+    let rem_s = secs % 60;
+    if days > 0 {
+        if hours > 0 {
+            format!("{days}d {hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if hours > 0 {
+        format!("{hours}h {mins:02}m")
+    } else if mins < 10 {
+        format!("{mins}m {rem_s:02}s")
+    } else {
+        format!("{mins}m")
     }
 }
 

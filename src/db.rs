@@ -347,6 +347,32 @@ impl Db {
         Ok(())
     }
 
+    /// Returns a fast lookup map of all indexed files: `path -> (size_bytes, mtime_ns, chunk_count)`.
+    pub fn indexed_file_snapshots(&self) -> Result<HashMap<String, (u64, i64, usize)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.path, f.size_bytes, f.mtime_ns, COUNT(c.id)
+             FROM files f
+             LEFT JOIN chunks c ON c.file_id = f.id
+             GROUP BY f.id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?.max(0) as usize,
+                ),
+            ))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (path, meta) = row?;
+            map.insert(path, meta);
+        }
+        Ok(map)
+    }
+
     pub fn pending_embedding_count(&self) -> Result<usize> {
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM pending_embeddings",

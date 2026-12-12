@@ -2,8 +2,8 @@
 //! and the desktop GUI (`gemseek-gui`): file launching, clipboard, formatting, DB/daemon
 //! snapshots, watched folder mutations, API key & pacing persistence, and path completion.
 
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -358,25 +358,233 @@ pub fn save_pacing_settings(
     }
 }
 
-/// Builds readable preview body text for a selected search hit.
+const MAX_STREAM_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PREVIEW_LINE_CHARS: usize = 400;
+const THUMB_CACHE_LIMIT: usize = 32;
+
+/// Streams a line window around `line_start` (1-based) from any text/code file up to 64 MiB
+/// using constant memory, returning `(first_line_no_1based, lines)`.
+pub fn read_line_window(
+    path: &Path,
+    line_start: usize,
+    context_before: usize,
+    max_lines: usize,
+) -> Option<(usize, Vec<String>)> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let target_start = line_start.max(1).saturating_sub(1 + context_before);
+    let mut buf = Vec::with_capacity(512);
+    let mut scanned_bytes = 0u64;
+    let mut idx = 0usize;
+    let mut out = Vec::with_capacity(max_lines.min(160));
+
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        scanned_bytes = scanned_bytes.saturating_add(n as u64);
+        if scanned_bytes > MAX_STREAM_SCAN_BYTES {
+            break;
+        }
+        if idx >= target_start {
+            // Trim trailing CR/LF
+            while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                buf.pop();
+            }
+            let decoded = match std::str::from_utf8(&buf) {
+                Ok(s) => s.to_string(),
+                Err(_) => decode_text_bytes(&buf)
+                    .unwrap_or_else(|| String::from_utf8_lossy(&buf).into_owned()),
+            };
+            let clipped = if decoded.chars().count() > MAX_PREVIEW_LINE_CHARS {
+                let mut s: String = decoded.chars().take(MAX_PREVIEW_LINE_CHARS).collect();
+                s.push('…');
+                s
+            } else {
+                decoded
+            };
+            out.push(clipped);
+            if out.len() >= max_lines {
+                break;
+            }
+        }
+        idx += 1;
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some((target_start + 1, out))
+    }
+}
+
+/// Builds readable, line-numbered preview body text for a selected search hit (works even on
+/// multi-megabyte CSV/log files via streaming line-window reads).
 pub fn preview_text_for_hit(hit: &SearchHit) -> String {
     if matches!(hit.kind, FileKind::Text | FileKind::Code)
         && let Some(start) = hit.line_start
-        && let Ok(meta) = fs::metadata(&hit.path)
-        && meta.len() <= 512 * 1024
-        && let Ok(bytes) = fs::read(&hit.path)
-        && let Some(decoded) = decode_text_bytes(&bytes)
+        && let Some((first_no, lines)) = read_line_window(Path::new(&hit.path), start, 4, 55)
     {
-        let excerpt: Vec<&str> = decoded
-            .lines()
-            .skip(start.saturating_sub(1))
-            .take(45)
-            .collect();
-        if !excerpt.is_empty() {
-            return excerpt.join("\n");
-        }
+        return lines
+            .into_iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let no = first_no + i;
+                let mark = if no >= start && no <= hit.line_end.unwrap_or(start) {
+                    '▎'
+                } else {
+                    ' '
+                };
+                format!("{mark}{no:>4} │ {line}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
     }
     hit.snippet.clone()
+}
+
+/// Renders & caches a PNG thumbnail for a PDF page (via `pdftoppm`) or video timestamp (via
+/// `ffmpeg`) for high-DPI GPU display in `gemseek-gui`. Returns `None` if unsupported or tool missing.
+pub fn ensure_visual_thumbnail(hit: &SearchHit) -> Option<PathBuf> {
+    let path = Path::new(&hit.path);
+    if !path.is_file() {
+        return None;
+    }
+    if hit.kind == FileKind::Image && is_previewable_image_path(path) {
+        return Some(path.to_path_buf());
+    }
+    if !matches!(hit.kind, FileKind::Pdf | FileKind::Video) {
+        return None;
+    }
+
+    let mtime = fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let key_input = format!("{}|{}|{}", hit.path, mtime, hit.locator);
+    let hash = blake3::hash(key_input.as_bytes()).to_hex();
+    let cache_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("gemseek-thumbs");
+    let _ = fs::create_dir_all(&cache_dir);
+    let out_path = cache_dir.join(format!("{}.png", &hash[..24]));
+    if out_path.is_file() {
+        return Some(out_path);
+    }
+
+    let png_bytes = match hit.kind {
+        FileKind::Pdf => {
+            let page = hit.page_start.unwrap_or(1).max(1);
+            let out = Command::new("pdftoppm")
+                .args([
+                    "-png",
+                    "-scale-to",
+                    "640",
+                    "-f",
+                    &page.to_string(),
+                    "-l",
+                    &page.to_string(),
+                    "-singlefile",
+                ])
+                .arg(path)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() || out.stdout.is_empty() {
+                return None;
+            }
+            out.stdout
+        }
+        FileKind::Video => {
+            let seek = hit.time_start_secs.unwrap_or(1);
+            let out = Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    &seek.to_string(),
+                    "-i",
+                ])
+                .arg(path)
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=640:-2",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "png",
+                    "-",
+                ])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() || out.stdout.is_empty() {
+                return None;
+            }
+            out.stdout
+        }
+        _ => return None,
+    };
+
+    let tmp_path = cache_dir.join(format!("{}.tmp", &hash[..24]));
+    fs::write(&tmp_path, &png_bytes).ok()?;
+    let _ = fs::rename(&tmp_path, &out_path);
+    prune_thumb_cache(&cache_dir);
+    Some(out_path)
+}
+
+fn prune_thumb_cache(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("png") {
+                return None;
+            }
+            let mtime = e.metadata().ok()?.modified().ok()?;
+            Some((mtime, p))
+        })
+        .collect();
+    if files.len() <= THUMB_CACHE_LIMIT {
+        return;
+    }
+    files.sort_by_key(|(t, _)| *t);
+    let drop_n = files.len().saturating_sub(THUMB_CACHE_LIMIT);
+    for (_, p) in files.into_iter().take(drop_n) {
+        let _ = fs::remove_file(p);
+    }
+}
+
+/// Human-readable relative elapsed time (`12s ago`, `4m ago`, `2h ago`, `3d ago`).
+pub fn format_relative_age(unix_ts: i64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let diff = now.saturating_sub(unix_ts).max(0);
+    if diff < 60 {
+        format!("{diff}s ago")
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86_400)
+    }
 }
 
 /// Returns true if `path` is an image format directly decodable by the `image` crate.
@@ -500,11 +708,16 @@ pub fn complete_fs_path(raw_input: &str, dirs_only: bool, media_only: bool) -> P
 
     // Directories first, then alphabetical.
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let candidates: Vec<String> = entries.into_iter().take(40).map(|(_, p)| p).collect();
+    let mut candidates: Vec<String> = entries.into_iter().take(40).map(|(_, p)| p).collect();
 
-    let expanded = if candidates.len() == 1 {
+    // When browsing directly inside a directory (no typed prefix), prepend `../` for mouse nav up.
+    if prefix.is_empty() && search_dir.parent().is_some() {
+        candidates.insert(0, "../".to_string());
+    }
+
+    let expanded = if candidates.len() == 1 && candidates[0] != "../" {
         Some(candidates[0].clone())
-    } else if candidates.len() > 1 {
+    } else if candidates.len() > 1 && !prefix.is_empty() {
         let common = longest_common_prefix(&candidates);
         if common.len() > trimmed.len() {
             Some(common)
@@ -572,6 +785,33 @@ fn spawn_detached(mut cmd: Command) -> bool {
             true
         }
         Err(_) => false,
+    }
+}
+
+/// Opens a file or folder with `xdg-open`, returning an explicit error if missing on disk.
+pub fn open_existing_path(path: &Path) -> Result<(), &'static str> {
+    if !path.exists() {
+        return Err("File no longer exists on disk");
+    }
+    if open_path(path) {
+        Ok(())
+    } else {
+        Err("xdg-open failed")
+    }
+}
+
+/// Opens the containing folder of `path`, returning an explicit error if missing on disk.
+pub fn open_existing_parent_folder(path: &Path) -> Result<(), &'static str> {
+    let Some(parent) = path.parent() else {
+        return Err("No parent folder");
+    };
+    if !parent.exists() {
+        return Err("Folder no longer exists on disk");
+    }
+    if open_path(parent) {
+        Ok(())
+    } else {
+        Err("xdg-open failed")
     }
 }
 
@@ -794,5 +1034,25 @@ mod tests {
         assert_eq!(media.candidates.len(), 3); // 2 dirs + 1 png, excludes .txt
         assert!(media.candidates.iter().any(|c| c.ends_with("alpha_pic.png")));
         assert!(!media.candidates.iter().any(|c| c.ends_with("alpha_note.txt")));
+
+        // Browsing a directory directly (trailing `/`) prepends `../` for parent navigation
+        let browse = complete_fs_path(&format!("{}/", dir.path().display()), true, false);
+        assert_eq!(browse.candidates.first().map(String::as_str), Some("../"));
+    }
+
+    #[test]
+    fn streaming_line_window_reads_around_target_line() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("big.csv");
+        let content: String = (1..=200)
+            .map(|i| format!("row_{i},value_{i}\n"))
+            .collect();
+        fs::write(&file, content).unwrap();
+
+        let (first_no, lines) = read_line_window(&file, 150, 3, 10).unwrap();
+        assert_eq!(first_no, 147);
+        assert_eq!(lines.len(), 10);
+        assert_eq!(lines[0], "row_147,value_147");
+        assert_eq!(lines[3], "row_150,value_150");
     }
 }

@@ -100,6 +100,7 @@ pub enum Modal {
         input: TextInput,
         candidates: Vec<String>,
         selected_candidate: Option<usize>,
+        candidate_scroll: usize,
     },
 }
 
@@ -168,6 +169,7 @@ pub struct HitMap {
     pub folders_area: Rect,
     pub logs_area: Rect,
     pub split_area: Rect,
+    pub modal_list_area: Rect,
     pub preview_visual_size: Option<(u16, u16)>,
 }
 
@@ -179,6 +181,7 @@ impl HitMap {
         self.folders_area = Rect::default();
         self.logs_area = Rect::default();
         self.split_area = Rect::default();
+        self.modal_list_area = Rect::default();
         self.preview_visual_size = None;
     }
 
@@ -491,6 +494,7 @@ impl TuiState {
             input,
             candidates: comp.candidates,
             selected_candidate: None,
+            candidate_scroll: 0,
         });
     }
 
@@ -499,6 +503,7 @@ impl TuiState {
         input: &TextInput,
         candidates: &mut Vec<String>,
         selected_candidate: &mut Option<usize>,
+        candidate_scroll: &mut usize,
     ) {
         let comp = complete_fs_path(
             input.as_str(),
@@ -507,6 +512,25 @@ impl TuiState {
         );
         *candidates = comp.candidates;
         *selected_candidate = None;
+        *candidate_scroll = 0;
+    }
+
+    fn parent_dir_display(raw: &str) -> String {
+        let expanded = expand_tilde(raw);
+        let cur = if expanded.is_dir() {
+            expanded
+        } else {
+            expanded
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or(expanded)
+        };
+        let parent = cur.parent().unwrap_or(&cur);
+        let mut s = parent.display().to_string();
+        if !s.ends_with('/') {
+            s.push('/');
+        }
+        s
     }
 
     fn confirm_path_modal(&mut self) -> TuiAction {
@@ -515,6 +539,7 @@ impl TuiState {
             input,
             candidates,
             selected_candidate,
+            ..
         }) = self.modal.clone()
         else {
             return TuiAction::None;
@@ -524,6 +549,28 @@ impl TuiState {
             .and_then(|i| candidates.get(i))
             .cloned()
             .unwrap_or_else(|| input.as_str().trim().to_string());
+
+        if chosen_raw == "../" {
+            let up = Self::parent_dir_display(input.as_str());
+            if let Some(Modal::PathPicker {
+                kind,
+                input,
+                candidates,
+                selected_candidate,
+                candidate_scroll,
+            }) = &mut self.modal
+            {
+                input.set(up);
+                Self::refresh_modal_candidates(
+                    *kind,
+                    input,
+                    candidates,
+                    selected_candidate,
+                    candidate_scroll,
+                );
+            }
+            return TuiAction::None;
+        }
 
         if chosen_raw.is_empty() {
             self.toast_err("Enter a path first");
@@ -552,10 +599,17 @@ impl TuiState {
                         input,
                         candidates,
                         selected_candidate,
+                        candidate_scroll,
                     }) = &mut self.modal
                     {
                         input.set(next_s);
-                        Self::refresh_modal_candidates(*kind, input, candidates, selected_candidate);
+                        Self::refresh_modal_candidates(
+                            *kind,
+                            input,
+                            candidates,
+                            selected_candidate,
+                            candidate_scroll,
+                        );
                     }
                     return TuiAction::None;
                 }
@@ -665,10 +719,17 @@ impl TuiState {
             input,
             candidates,
             selected_candidate,
+            candidate_scroll,
         }) = &mut self.modal
         {
             if input.insert_str(text) {
-                Self::refresh_modal_candidates(*kind, input, candidates, selected_candidate);
+                Self::refresh_modal_candidates(
+                    *kind,
+                    input,
+                    candidates,
+                    selected_candidate,
+                    candidate_scroll,
+                );
             }
             return TuiAction::None;
         }
@@ -752,6 +813,7 @@ impl TuiState {
                 input,
                 candidates,
                 selected_candidate,
+                candidate_scroll,
             }) => {
                 let kind = *kind;
                 match key.code {
@@ -768,7 +830,13 @@ impl TuiState {
                         );
                         if let Some(exp) = comp.expanded {
                             input.set(exp);
-                            Self::refresh_modal_candidates(kind, input, candidates, selected_candidate);
+                            Self::refresh_modal_candidates(
+                                kind,
+                                input,
+                                candidates,
+                                selected_candidate,
+                                candidate_scroll,
+                            );
                         } else if !comp.candidates.is_empty() {
                             let next = match *selected_candidate {
                                 None => 0,
@@ -776,7 +844,12 @@ impl TuiState {
                             };
                             *candidates = comp.candidates;
                             *selected_candidate = Some(next);
-                            if let Some(sel) = candidates.get(next) {
+                            if next < *candidate_scroll {
+                                *candidate_scroll = next;
+                            }
+                            if let Some(sel) = candidates.get(next)
+                                && sel != "../"
+                            {
                                 input.set(sel.clone());
                             }
                         }
@@ -789,18 +862,33 @@ impl TuiState {
                                 Some(i) => (i + 1).min(candidates.len() - 1),
                             };
                             *selected_candidate = Some(next);
+                            if next >= *candidate_scroll + 8 {
+                                *candidate_scroll = next.saturating_sub(7);
+                            }
                         }
                         TuiAction::None
                     }
                     KeyCode::Up => {
                         if let Some(i) = *selected_candidate {
-                            *selected_candidate = i.checked_sub(1);
+                            let next = i.checked_sub(1);
+                            *selected_candidate = next;
+                            if let Some(n) = next
+                                && n < *candidate_scroll
+                            {
+                                *candidate_scroll = n;
+                            }
                         }
                         TuiAction::None
                     }
                     _ => {
                         if input.handle_key(key) == TextEdit::Changed {
-                            Self::refresh_modal_candidates(kind, input, candidates, selected_candidate);
+                            Self::refresh_modal_candidates(
+                                kind,
+                                input,
+                                candidates,
+                                selected_candidate,
+                                candidate_scroll,
+                            );
                         }
                         TuiAction::None
                     }
@@ -953,11 +1041,17 @@ impl TuiState {
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.selected_watch_root = self.selected_watch_root.saturating_sub(1);
+                if (self.selected_watch_root as u16) < self.folders_scroll {
+                    self.folders_scroll = self.selected_watch_root as u16;
+                }
                 TuiAction::None
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 if count > 0 {
                     self.selected_watch_root = (self.selected_watch_root + 1).min(count - 1);
+                    if self.selected_watch_root > self.folders_scroll as usize + 3 {
+                        self.folders_scroll = (self.selected_watch_root - 3) as u16;
+                    }
                 }
                 TuiAction::None
             }
@@ -1122,14 +1216,34 @@ impl TuiState {
                     input,
                     candidates,
                     selected_candidate,
+                    candidate_scroll,
                 }) = &mut self.modal
                     && let Some(cand) = candidates.get(idx).cloned()
                 {
-                    *selected_candidate = Some(idx);
-                    input.set(cand.clone());
-                    if cand.ends_with('/') {
+                    if cand == "../" {
+                        let up = Self::parent_dir_display(input.as_str());
+                        input.set(up);
                         picked_dir = true;
-                        Self::refresh_modal_candidates(*kind, input, candidates, selected_candidate);
+                        Self::refresh_modal_candidates(
+                            *kind,
+                            input,
+                            candidates,
+                            selected_candidate,
+                            candidate_scroll,
+                        );
+                    } else {
+                        *selected_candidate = Some(idx);
+                        input.set(cand.clone());
+                        if cand.ends_with('/') {
+                            picked_dir = true;
+                            Self::refresh_modal_candidates(
+                                *kind,
+                                input,
+                                candidates,
+                                selected_candidate,
+                                candidate_scroll,
+                            );
+                        }
                     }
                 }
                 if !picked_dir
@@ -1288,8 +1402,8 @@ impl TuiState {
 
             ClickTarget::SettingsField(field) => {
                 self.settings_field = field;
-                let inner_col = col.saturating_sub(rect.x + 1) as usize;
-                let w = rect.width.saturating_sub(2) as usize;
+                let inner_col = col.saturating_sub(rect.x + 2) as usize;
+                let w = rect.width.saturating_sub(3) as usize;
                 self.active_settings_input().click_at(inner_col, w);
                 TuiAction::None
             }
@@ -1323,6 +1437,19 @@ impl TuiState {
     }
 
     fn handle_wheel(&mut self, col: u16, row: u16, dir: isize, hitmap: &HitMap) -> TuiAction {
+        if let Some(Modal::PathPicker {
+            candidates,
+            candidate_scroll,
+            ..
+        }) = &mut self.modal
+        {
+            if contains(hitmap.modal_list_area, col, row) && !candidates.is_empty() {
+                let max_off = candidates.len().saturating_sub(1);
+                let next = (*candidate_scroll as isize + dir * 2).clamp(0, max_off as isize) as usize;
+                *candidate_scroll = next;
+            }
+            return TuiAction::None;
+        }
         if self.modal.is_some() {
             return TuiAction::None;
         }

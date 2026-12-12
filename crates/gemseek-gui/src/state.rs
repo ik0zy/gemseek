@@ -6,7 +6,8 @@ use std::process::{Command, Stdio};
 
 pub use gemseek::desktop::{
     AppSnapshot, AppTab, DaemonControl, MediaAttachment, PacingUpdate, add_watch_folder,
-    clear_api_key, key_source_label, load_snapshot, preview_text_for_hit, remove_watch_folder,
+    clear_api_key, ensure_visual_thumbnail, format_relative_age, key_source_label, load_snapshot,
+    open_existing_parent_folder, open_existing_path, preview_text_for_hit, remove_watch_folder,
     run_daemon_control, save_api_key, save_pacing_settings, trigger_rescan,
 };
 

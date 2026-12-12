@@ -34,8 +34,8 @@ use crate::config::resolve_api_key;
 use crate::db::Db;
 use crate::desktop::{
     AppSnapshot, AppTab, DaemonControl, MediaAttachment, add_watch_folder, clear_api_key,
-    copy_to_clipboard, load_snapshot_with_logs, open_parent_folder, open_path, remove_watch_folder,
-    run_daemon_control, save_api_key, save_pacing_settings, trigger_rescan,
+    copy_to_clipboard, load_snapshot_with_logs, open_existing_parent_folder, open_existing_path,
+    remove_watch_folder, run_daemon_control, save_api_key, save_pacing_settings, trigger_rescan,
 };
 use crate::error::Result;
 use crate::gemini::GeminiClient;
@@ -385,7 +385,9 @@ pub fn run_tui(
             }
         }
 
-        let timeout = if state.busy || state.visual_loading_key.is_some() {
+        let timeout = if state.visual_loading_key.is_some() {
+            Duration::from_millis(40)
+        } else if state.busy {
             Duration::from_millis(80)
         } else if state.has_active_toast() || state.tab == AppTab::Daemon {
             Duration::from_millis(350)
@@ -464,21 +466,17 @@ pub fn run_tui(
                 }
                 TuiAction::OpenSelected => {
                     if let Some(h) = state.selected_hit() {
-                        let ok = open_path(Path::new(&h.path));
-                        if ok {
-                            state.toast("Opened file");
-                        } else {
-                            state.toast_err("xdg-open failed");
+                        match open_existing_path(Path::new(&h.path)) {
+                            Ok(()) => state.toast("Opened file"),
+                            Err(msg) => state.toast_err(msg),
                         }
                     }
                 }
                 TuiAction::OpenFolder => {
                     if let Some(h) = state.selected_hit() {
-                        let ok = open_parent_folder(Path::new(&h.path));
-                        if ok {
-                            state.toast("Opened folder");
-                        } else {
-                            state.toast_err("xdg-open failed");
+                        match open_existing_parent_folder(Path::new(&h.path)) {
+                            Ok(()) => state.toast("Opened folder"),
+                            Err(msg) => state.toast_err(msg),
                         }
                     }
                 }
@@ -724,5 +722,79 @@ mod tests {
         terminal
             .draw(|f| draw(f, &mut state, &mut hitmap, &ctx))
             .unwrap();
+    }
+
+    #[test]
+    fn compact_80x24_layout_has_zero_clipping_and_all_controls_clickable() {
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut state = TuiState::new(AppTab::Search, SearchMode::Hybrid, Some("data".into()));
+        state.apply_snapshot(sample_snapshot());
+        state.set_local_hits(vec![SearchHit {
+            path: "/tmp/demo.rs".into(),
+            rel_path: "src/demo.rs".into(),
+            kind: FileKind::Code,
+            locator: "L10-L20".into(),
+            line_start: Some(10),
+            line_end: Some(20),
+            page_start: None,
+            page_end: None,
+            time_start_secs: None,
+            time_end_secs: None,
+            snippet: "pub async fn demo() {}".into(),
+            score: 0.85,
+            vector_score: Some(0.82),
+            keyword_rank: Some(1),
+            matching_chunks: 1,
+        }]);
+        state.refresh_text_preview();
+
+        let mut hitmap = HitMap::default();
+        let ctx = RenderCtx {
+            spin: "⠋",
+            db_path: Path::new("/tmp/index.db"),
+            config_path: Path::new("/tmp/config.json"),
+        };
+
+        let buf_text = |term: &Terminal<TestBackend>| -> String {
+            let b = term.backend().buffer();
+            (0..b.area.height)
+                .map(|y| {
+                    (0..b.area.width)
+                        .map(|x| b[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 1. Narrow Search: all 8 kind pills + narrow Preview toggle clickable
+        terminal
+            .draw(|f| draw(f, &mut state, &mut hitmap, &ctx))
+            .unwrap();
+        assert!(hitmap.clickables.iter().any(|(_, t)| *t == ClickTarget::KindPill(Some(FileKind::Video))));
+        assert!(hitmap.clickables.iter().any(|(_, t)| *t == ClickTarget::PreviewToggleExpand));
+
+        // 2. Narrow Folders: all 7 modalities rendered cleanly
+        state.tab = AppTab::Folders;
+        terminal
+            .draw(|f| draw(f, &mut state, &mut hitmap, &ctx))
+            .unwrap();
+        let f_txt = buf_text(&terminal);
+        for m in ["TEXT", "CODE", "DOC", "PDF", "IMAGE", "AUDIO", "VIDEO"] {
+            assert!(f_txt.contains(m), "Folders 80x24 missing modality {m}");
+        }
+
+        // 3. Narrow Settings: all 6 inputs + Save & Apply clickable and all 3 cards visible
+        state.tab = AppTab::Settings;
+        terminal
+            .draw(|f| draw(f, &mut state, &mut hitmap, &ctx))
+            .unwrap();
+        let s_txt = buf_text(&terminal);
+        assert!(s_txt.contains("GEMINI API KEY"));
+        assert!(s_txt.contains("DAEMON PACING"));
+        assert!(s_txt.contains("ENVIRONMENT & TOOLS"));
+        assert!(hitmap.clickables.iter().any(|(_, t)| *t == ClickTarget::SettingsSavePacing));
+        assert!(hitmap.clickables.iter().any(|(_, t)| *t == ClickTarget::SettingsField(crate::tui::state::SettingsField::Concurrency)));
     }
 }

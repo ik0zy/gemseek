@@ -2,7 +2,7 @@
 
 use gpui::{AnyElement, Div, IntoElement, KeyDownEvent, ParentElement, Styled, div, px};
 
-use crate::theme::{ACCENT, BG_ELEVATED, BORDER, BORDER_STRONG, TEXT_MUTED, TEXT_PRIMARY, c};
+use crate::theme::{ACCENT, BG_ELEVATED, BORDER_STRONG, TEXT_MUTED, TEXT_PRIMARY, c};
 
 /// Result of feeding a `KeyDownEvent` into a `TextBuffer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +18,7 @@ pub struct TextBuffer {
     text: String,
     cursor: usize,
     pub masked: bool,
+    reveal: bool,
 }
 
 impl TextBuffer {
@@ -28,6 +29,7 @@ impl TextBuffer {
             text,
             cursor,
             masked: false,
+            reveal: false,
         }
     }
 
@@ -36,6 +38,7 @@ impl TextBuffer {
             text: String::new(),
             cursor: 0,
             masked: true,
+            reveal: false,
         }
     }
 
@@ -45,6 +48,21 @@ impl TextBuffer {
 
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
+    }
+
+    pub fn is_masked_hidden(&self) -> bool {
+        self.masked && !self.reveal
+    }
+
+    pub fn toggle_reveal(&mut self) {
+        if self.masked {
+            self.reveal = !self.reveal;
+        }
+    }
+
+    pub fn set(&mut self, value: impl Into<String>) {
+        self.text = value.into();
+        self.cursor = self.text.chars().count();
     }
 
     pub fn clear(&mut self) -> bool {
@@ -97,6 +115,15 @@ impl TextBuffer {
         true
     }
 
+    pub fn delete_to_end(&mut self) -> bool {
+        if self.cursor >= self.text.chars().count() {
+            return false;
+        }
+        let b = self.byte_index(self.cursor);
+        self.text.truncate(b);
+        true
+    }
+
     pub fn delete_word_back(&mut self) -> bool {
         if self.cursor == 0 {
             return false;
@@ -132,6 +159,45 @@ impl TextBuffer {
         true
     }
 
+    pub fn move_word_left(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut i = self.cursor.min(chars.len());
+        while i > 0 && chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        if i == self.cursor {
+            return false;
+        }
+        self.cursor = i;
+        true
+    }
+
+    pub fn move_word_right(&mut self) -> bool {
+        let chars: Vec<char> = self.text.chars().collect();
+        let len = chars.len();
+        if self.cursor >= len {
+            return false;
+        }
+        let mut i = self.cursor;
+        while i < len && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        while i < len && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i == self.cursor {
+            return false;
+        }
+        self.cursor = i;
+        true
+    }
+
     pub fn move_home(&mut self) -> bool {
         if self.cursor == 0 {
             return false;
@@ -149,8 +215,8 @@ impl TextBuffer {
         true
     }
 
-    /// Handles text-editing keys (`backspace`, `delete`, `left`, `right`, `home`, `end`,
-    /// `Ctrl+W`, `Ctrl+U`, `Ctrl+V` with clipboard text, and printable characters).
+    /// Handles text-editing keys (`backspace`, `delete`, arrows, `Ctrl+Left/Right`, `home`,
+    /// `end`, `Ctrl+W`, `Ctrl+U`, `Ctrl+K`, `Ctrl+V` with clipboard text, and printable chars).
     pub fn handle_key_down(&mut self, ev: &KeyDownEvent, clipboard: Option<&str>) -> InputEdit {
         let ks = &ev.keystroke;
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
@@ -165,9 +231,30 @@ impl TextBuffer {
                         InputEdit::None
                     };
                 }
+                "k" => {
+                    return if self.delete_to_end() {
+                        InputEdit::Changed
+                    } else {
+                        InputEdit::None
+                    };
+                }
                 "w" | "backspace" => {
                     return if self.delete_word_back() {
                         InputEdit::Changed
+                    } else {
+                        InputEdit::None
+                    };
+                }
+                "left" => {
+                    return if self.move_word_left() {
+                        InputEdit::CursorMoved
+                    } else {
+                        InputEdit::None
+                    };
+                }
+                "right" => {
+                    return if self.move_word_right() {
+                        InputEdit::CursorMoved
                     } else {
                         InputEdit::None
                     };
@@ -267,7 +354,7 @@ impl TextBuffer {
 
     /// Splits visible (or masked) text at the cursor into `(before, after)`.
     pub fn split_display(&self) -> (String, String) {
-        if self.masked {
+        if self.is_masked_hidden() {
             let total = self.text.chars().count();
             let before = "•".repeat(self.cursor.min(total));
             let after = "•".repeat(total.saturating_sub(self.cursor));
@@ -358,11 +445,6 @@ impl OptionalChild for Div {
     }
 }
 
-#[allow(dead_code)]
-pub fn subtle_field_border() -> u32 {
-    BORDER
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn masked_buffer_hides_secret_characters() {
+    fn masked_buffer_hides_and_reveals_secret_characters() {
         let mut buf = TextBuffer::masked();
         buf.insert_str("secret123");
         buf.move_left();
@@ -396,5 +478,10 @@ mod tests {
         assert_eq!(after.chars().count(), 2);
         assert!(!before.contains('s'));
         assert!(!after.contains('3'));
+
+        buf.toggle_reveal();
+        let (before2, after2) = buf.split_display();
+        assert_eq!(before2, "secret1");
+        assert_eq!(after2, "23");
     }
 }

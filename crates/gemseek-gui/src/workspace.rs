@@ -3,13 +3,15 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gemseek::config::resolve_api_key;
+use gemseek::config::{
+    DEFAULT_RPD_LIMIT, DEFAULT_RPM_LIMIT, DEFAULT_TPM_LIMIT, resolve_api_key,
+};
 use gemseek::db::Db;
 use gemseek::desktop::{
     format_bytes, format_eta, kind_filter_label, mode_label, next_kind_filter, next_mode,
-    open_parent_folder, open_path, score_label,
+    score_label,
 };
 use gemseek::gemini::GeminiClient;
 use gemseek::rate_limit::RateLimitConfig;
@@ -25,18 +27,20 @@ use gpui::{
 use crate::launcher::is_previewable_image;
 use crate::state::{
     AppSnapshot, AppTab, DaemonControl, MediaAttachment, PacingUpdate, add_watch_folder,
-    clear_api_key, key_source_label, load_snapshot, preview_text_for_hit, remove_watch_folder,
+    clear_api_key, ensure_visual_thumbnail, format_relative_age, key_source_label, load_snapshot,
+    open_existing_parent_folder, open_existing_path, preview_text_for_hit, remove_watch_folder,
     run_daemon_control, save_api_key, save_pacing_settings, trigger_rescan,
 };
 use crate::text_input::{InputEdit, TextBuffer};
 use crate::theme::{
-    ACCENT, ACCENT_DIM, BG_CANVAS, BG_ELEVATED, BG_PILL, BG_SELECTED, BG_SURFACE, BORDER,
-    BORDER_STRONG, STATUS_OK, STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
+    ACCENT, ACCENT_DIM, BG_CANVAS, BG_ELEVATED, BG_HOVER, BG_PILL, BG_SELECTED, BG_SURFACE, BORDER,
+    BORDER_STRONG, STATUS_ERR, STATUS_OK, STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c,
     daemon_status_color, hairline_h, hairline_v, key_hint, kind_badge, progress_bar,
     section_heading, status_dot,
 };
 
 const WORKSPACE_LIMIT: usize = 50;
+const DOUBLE_CLICK_MS: u64 = 450;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveField {
@@ -67,14 +71,19 @@ pub struct WorkspaceView {
     mode: SearchMode,
     kind: Option<FileKind>,
     chunks_mode: bool,
+    broad_scores: bool,
     media: Option<MediaAttachment>,
     hits: Vec<SearchHit>,
     selected: usize,
     preview_text: String,
+    preview_file_size: Option<String>,
     preview_for: Option<(String, Option<usize>)>,
+    thumb_path: Option<PathBuf>,
+    thumb_seq: u64,
     searching: bool,
     search_seq: u64,
     semantic_key: Option<String>,
+    last_row_click: Option<(usize, Instant)>,
 
     // Settings buffers
     api_key_input: TextBuffer,
@@ -83,9 +92,11 @@ pub struct WorkspaceView {
     rpd_input: TextBuffer,
     interval_input: TextBuffer,
     concurrency_input: TextBuffer,
+    settings_dirty: bool,
 
-    // Live snapshot & toast
+    // Live snapshot, logs follow & toast
     snapshot: Option<AppSnapshot>,
+    logs_follow: bool,
     banner: Option<(String, bool)>,
     poll_generation: u64,
 }
@@ -137,21 +148,28 @@ impl WorkspaceView {
             mode: SearchMode::Hybrid,
             kind: None,
             chunks_mode: false,
+            broad_scores: false,
             media: None,
             hits: Vec::new(),
             selected: 0,
             preview_text: String::new(),
+            preview_file_size: None,
             preview_for: None,
+            thumb_path: None,
+            thumb_seq: 0,
             searching: false,
             search_seq: 0,
             semantic_key: None,
+            last_row_click: None,
             api_key_input: TextBuffer::masked(),
             rpm_input: TextBuffer::new(rpm),
             tpm_input: TextBuffer::new(tpm),
             rpd_input: TextBuffer::new(rpd),
             interval_input: TextBuffer::new(interval),
             concurrency_input: TextBuffer::new(conc),
+            settings_dirty: false,
             snapshot,
+            logs_follow: true,
             banner: None,
             poll_generation: 0,
         }
@@ -217,7 +235,20 @@ impl WorkspaceView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Ok(snap) = res {
+                    if !this.settings_dirty {
+                        this.rpm_input.set(snap.daemon.rpm_limit.to_string());
+                        this.tpm_input.set(snap.daemon.tpm_limit.to_string());
+                        this.rpd_input.set(snap.daemon.rpd_limit.to_string());
+                        this.interval_input
+                            .set(snap.daemon.interval_secs.to_string());
+                        this.concurrency_input
+                            .set(snap.daemon.concurrency.to_string());
+                    }
+                    let log_count = snap.log_lines.len();
                     this.snapshot = Some(snap);
+                    if this.logs_follow && log_count > 0 {
+                        this.logs_scroll.scroll_to_item(log_count - 1);
+                    }
                     cx.notify();
                 }
             });
@@ -232,11 +263,12 @@ impl WorkspaceView {
             .map(|m| m.path().to_string_lossy().into_owned())
             .unwrap_or_default();
         format!(
-            "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{media_s}",
+            "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{media_s}",
             self.query.as_str().trim(),
             self.mode,
             kind_filter_label(self.kind),
-            self.chunks_mode
+            self.chunks_mode,
+            self.broad_scores
         )
     }
 
@@ -244,7 +276,7 @@ impl WorkspaceView {
         self.hits.get(self.selected)
     }
 
-    fn refresh_preview(&mut self) {
+    fn refresh_preview(&mut self, cx: &mut Context<Self>) {
         let want = self
             .selected_hit()
             .map(|h| (h.path.clone(), h.line_start));
@@ -255,7 +287,39 @@ impl WorkspaceView {
             .selected_hit()
             .map(preview_text_for_hit)
             .unwrap_or_default();
+        self.preview_file_size = self
+            .selected_hit()
+            .and_then(|h| std::fs::metadata(&h.path).ok())
+            .map(|m| format_bytes(m.len()));
         self.preview_for = want;
+
+        // Immediately display local images; render PDF page / video frame thumbnails off-thread.
+        self.thumb_seq = self.thumb_seq.wrapping_add(1);
+        let seq = self.thumb_seq;
+        let Some(hit) = self.selected_hit().cloned() else {
+            self.thumb_path = None;
+            return;
+        };
+        if is_previewable_image(&hit) {
+            self.thumb_path = Some(PathBuf::from(&hit.path));
+            return;
+        }
+        self.thumb_path = None;
+        if matches!(hit.kind, FileKind::Pdf | FileKind::Video) {
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { ensure_visual_thumbnail(&hit) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.thumb_seq == seq {
+                        this.thumb_path = res;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -268,7 +332,7 @@ impl WorkspaceView {
         if next != self.selected {
             self.selected = next;
             self.results_scroll.scroll_to_item(self.selected);
-            self.refresh_preview();
+            self.refresh_preview(cx);
             cx.notify();
         }
     }
@@ -296,7 +360,7 @@ impl WorkspaceView {
             exts: Vec::new(),
             limit: WORKSPACE_LIMIT,
             chunks: self.chunks_mode,
-            min_score: None,
+            min_score: if self.broad_scores { Some(0.0) } else { None },
         }
     }
 
@@ -309,7 +373,7 @@ impl WorkspaceView {
         if q.is_empty() {
             self.hits.clear();
             self.selected = 0;
-            self.refresh_preview();
+            self.refresh_preview(cx);
             cx.notify();
             return;
         }
@@ -349,7 +413,7 @@ impl WorkspaceView {
                     Ok(hits) => {
                         this.hits = hits;
                         this.selected = 0;
-                        this.refresh_preview();
+                        this.refresh_preview(cx);
                     }
                     Err(e) => this.set_banner(e, true),
                 }
@@ -415,9 +479,12 @@ impl WorkspaceView {
                         this.selected = 0;
                         this.semantic_key = Some(key);
                         if this.hits.is_empty() {
-                            this.set_banner("No semantic matches above noise threshold.", false);
+                            this.set_banner(
+                                "No semantic matches above noise threshold (toggle All Scores / Ctrl+B).",
+                                false,
+                            );
                         }
-                        this.refresh_preview();
+                        this.refresh_preview(cx);
                     }
                     Err(e) => this.set_banner(e, true),
                 }
@@ -598,6 +665,7 @@ impl WorkspaceView {
                 cx.notify();
             }
             Ok(update) => {
+                self.settings_dirty = false;
                 let db_path = self.db_path.clone();
                 let req_model = self.req_model.clone();
                 let req_dim = self.req_dim;
@@ -697,11 +765,10 @@ impl WorkspaceView {
                 if needs_semantic {
                     self.trigger_semantic_search(cx);
                 } else if let Some(hit) = self.selected_hit() {
-                    let ok = open_path(Path::new(&hit.path));
-                    self.set_banner(
-                        if ok { "Opened file" } else { "xdg-open failed" },
-                        !ok,
-                    );
+                    match open_existing_path(Path::new(&hit.path)) {
+                        Ok(()) => self.set_banner("Opened file", false),
+                        Err(msg) => self.set_banner(msg, true),
+                    }
                     cx.notify();
                 }
                 return;
@@ -717,17 +784,36 @@ impl WorkspaceView {
                     self.trigger_local_search(cx);
                     return;
                 }
+                "b" => {
+                    self.broad_scores = !self.broad_scores;
+                    self.semantic_key = None;
+                    self.set_banner(
+                        if self.broad_scores {
+                            "Score filter: All Scores (min-score 0)"
+                        } else {
+                            "Score filter: Smart"
+                        },
+                        false,
+                    );
+                    cx.notify();
+                    return;
+                }
+                "g" => {
+                    self.chunks_mode = !self.chunks_mode;
+                    self.semantic_key = None;
+                    self.trigger_local_search(cx);
+                    return;
+                }
                 "f" => {
                     self.pick_media_attachment(cx);
                     return;
                 }
                 "o" => {
                     if let Some(hit) = self.selected_hit() {
-                        let ok = open_parent_folder(Path::new(&hit.path));
-                        self.set_banner(
-                            if ok { "Opened folder" } else { "xdg-open failed" },
-                            !ok,
-                        );
+                        match open_existing_parent_folder(Path::new(&hit.path)) {
+                            Ok(()) => self.set_banner("Opened folder", false),
+                            Err(msg) => self.set_banner(msg, true),
+                        }
                         cx.notify();
                     }
                     return;
@@ -738,6 +824,14 @@ impl WorkspaceView {
                         self.set_banner("Copied path", false);
                         cx.notify();
                     }
+                    return;
+                }
+                "n" => {
+                    self.move_selection(1, cx);
+                    return;
+                }
+                "p" => {
+                    self.move_selection(-1, cx);
                     return;
                 }
                 _ => {}
@@ -756,14 +850,33 @@ impl WorkspaceView {
     }
 
     fn handle_settings_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ctrl = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
+        if ctrl && ev.keystroke.key == "r" {
+            self.api_key_input.toggle_reveal();
+            cx.notify();
+            return;
+        }
         if ev.keystroke.key == "tab" {
-            self.active_field = match self.active_field {
-                ActiveField::ApiKey => ActiveField::Rpm,
-                ActiveField::Rpm => ActiveField::Tpm,
-                ActiveField::Tpm => ActiveField::Rpd,
-                ActiveField::Rpd => ActiveField::Interval,
-                ActiveField::Interval => ActiveField::Concurrency,
-                _ => ActiveField::ApiKey,
+            let shift = ev.keystroke.modifiers.shift;
+            self.active_field = if shift {
+                match self.active_field {
+                    ActiveField::ApiKey => ActiveField::Concurrency,
+                    ActiveField::Rpm => ActiveField::ApiKey,
+                    ActiveField::Tpm => ActiveField::Rpm,
+                    ActiveField::Rpd => ActiveField::Tpm,
+                    ActiveField::Interval => ActiveField::Rpd,
+                    ActiveField::Concurrency => ActiveField::Interval,
+                    _ => ActiveField::ApiKey,
+                }
+            } else {
+                match self.active_field {
+                    ActiveField::ApiKey => ActiveField::Rpm,
+                    ActiveField::Rpm => ActiveField::Tpm,
+                    ActiveField::Tpm => ActiveField::Rpd,
+                    ActiveField::Rpd => ActiveField::Interval,
+                    ActiveField::Interval => ActiveField::Concurrency,
+                    _ => ActiveField::ApiKey,
+                }
             };
             cx.notify();
             return;
@@ -778,7 +891,8 @@ impl WorkspaceView {
         }
 
         let clip = cx.read_from_clipboard().and_then(|c| c.text());
-        let buf = match self.active_field {
+        let field = self.active_field;
+        let buf = match field {
             ActiveField::ApiKey => &mut self.api_key_input,
             ActiveField::Rpm => &mut self.rpm_input,
             ActiveField::Tpm => &mut self.tpm_input,
@@ -787,7 +901,11 @@ impl WorkspaceView {
             ActiveField::Concurrency => &mut self.concurrency_input,
             ActiveField::Search => return,
         };
-        if buf.handle_key_down(ev, clip.as_deref()) != InputEdit::None {
+        let edit = buf.handle_key_down(ev, clip.as_deref());
+        if edit == InputEdit::Changed && field != ActiveField::ApiKey {
+            self.settings_dirty = true;
+        }
+        if edit != InputEdit::None {
             cx.notify();
         }
     }
@@ -859,11 +977,13 @@ impl WorkspaceView {
                             .bg(c(BG_ELEVATED))
                             .border_1()
                             .border_color(c(BORDER))
+                            .hover(|s| s.bg(c(BG_HOVER)))
                             .cursor_pointer()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.switch_tab(AppTab::Daemon, cx);
                             }))
@@ -903,6 +1023,13 @@ impl WorkspaceView {
                 .bg(if active { c(BG_SELECTED) } else { c(BG_SURFACE) })
                 .border_l_2()
                 .border_color(if active { c(ACCENT) } else { c(BG_SURFACE) })
+                .hover(move |s| {
+                    if active {
+                        s.bg(c(BG_SELECTED))
+                    } else {
+                        s.bg(c(BG_HOVER))
+                    }
+                })
                 .cursor_pointer()
                 .flex()
                 .flex_row()
@@ -939,11 +1066,12 @@ impl WorkspaceView {
                 let lim = s.daemon.rpd_limit.max(1) as f32;
                 let ratio = (s.daemon.daily_calls_count as f32 / lim).min(1.0);
                 let files: usize = s.status.files_by_kind.values().sum();
+                let files_lbl = if files == 1 { "file" } else { "files" };
                 (
                     ratio,
                     format!("{}/{} RPD", s.daemon.daily_calls_count, s.daemon.rpd_limit),
                     format_bytes(s.status.db_size_bytes),
-                    format!("{files} indexed files"),
+                    format!("{files} indexed {files_lbl}"),
                 )
             }
             None => (0.0, "0/950 RPD".into(), "0 B".into(), "0 files".into()),
@@ -1106,6 +1234,49 @@ impl WorkspaceView {
             )
             .child(
                 div()
+                    .id("ws-btn-broad")
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(if self.broad_scores {
+                        c(ACCENT_DIM)
+                    } else {
+                        c(BG_PILL)
+                    })
+                    .border_1()
+                    .border_color(if self.broad_scores {
+                        c(ACCENT)
+                    } else {
+                        c(BORDER)
+                    })
+                    .text_size(px(11.0))
+                    .text_color(if self.broad_scores {
+                        c(ACCENT)
+                    } else {
+                        c(TEXT_SECONDARY)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.broad_scores = !this.broad_scores;
+                        this.semantic_key = None;
+                        this.set_banner(
+                            if this.broad_scores {
+                                "Score filter: All Scores (min-score 0)"
+                            } else {
+                                "Score filter: Smart"
+                            },
+                            false,
+                        );
+                        cx.notify();
+                    }))
+                    .child(if self.broad_scores {
+                        "All Scores"
+                    } else {
+                        "Smart"
+                    }),
+            )
+            .child(
+                div()
                     .id("ws-btn-mode")
                     .px(px(8.0))
                     .py(px(3.0))
@@ -1170,12 +1341,59 @@ impl WorkspaceView {
                     .child(format!("{} ×", att.short_label())),
             );
         }
+        if !self.query.is_empty() {
+            search_bar = search_bar.child(
+                div()
+                    .id("ws-clear-query")
+                    .px(px(7.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(c(BG_ELEVATED))
+                    .border_1()
+                    .border_color(c(BORDER))
+                    .text_size(px(11.0))
+                    .text_color(c(TEXT_MUTED))
+                    .hover(|s| s.bg(c(BG_HOVER)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.query.clear();
+                        this.media = None;
+                        this.semantic_key = None;
+                        this.trigger_local_search(cx);
+                    }))
+                    .child("×"),
+            );
+        }
         if self.searching {
             search_bar = search_bar.child(
                 div()
                     .text_size(px(11.5))
                     .text_color(c(ACCENT))
                     .child("searching…"),
+            );
+        } else {
+            let btn_lbl = if self.mode == SearchMode::Keyword && self.media.is_none() {
+                "Filter ↵"
+            } else {
+                "Search ↵"
+            };
+            search_bar = search_bar.child(
+                div()
+                    .id("ws-run-search")
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .bg(c(ACCENT_DIM))
+                    .border_1()
+                    .border_color(c(ACCENT))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(ACCENT))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.trigger_semantic_search(cx);
+                    }))
+                    .child(btn_lbl),
             );
         }
 
@@ -1232,20 +1450,35 @@ impl WorkspaceView {
                         .bg(if sel { c(BG_SELECTED) } else { c(BG_CANVAS) })
                         .border_l_2()
                         .border_color(if sel { c(ACCENT) } else { c(BG_CANVAS) })
+                        .hover(move |s| {
+                            if sel {
+                                s.bg(c(BG_SELECTED))
+                            } else {
+                                s.bg(c(BG_HOVER))
+                            }
+                        })
                         .cursor_pointer()
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.selected == idx {
+                            let now = Instant::now();
+                            let is_double = this.last_row_click.is_some_and(|(prev, at)| {
+                                prev == idx && at.elapsed() <= Duration::from_millis(DOUBLE_CLICK_MS)
+                            });
+                            this.selected = idx;
+                            this.last_row_click = Some((idx, now));
+                            this.refresh_preview(cx);
+                            if is_double {
+                                this.last_row_click = None;
                                 if let Some(h) = this.selected_hit() {
-                                    let _ = open_path(Path::new(&h.path));
+                                    match open_existing_path(Path::new(&h.path)) {
+                                        Ok(()) => this.set_banner("Opened file", false),
+                                        Err(msg) => this.set_banner(msg, true),
+                                    }
                                 }
-                            } else {
-                                this.selected = idx;
-                                this.refresh_preview();
-                                cx.notify();
                             }
+                            cx.notify();
                         }))
                         .child(
                             div()
@@ -1335,11 +1568,18 @@ impl WorkspaceView {
                                         div()
                                             .text_size(px(12.0))
                                             .text_color(c(TEXT_SECONDARY))
-                                            .child(format!(
-                                                "{} · {}",
-                                                hit.locator,
-                                                score_label(hit)
-                                            )),
+                                            .child(match &self.preview_file_size {
+                                                Some(sz) => format!(
+                                                    "{} · {} · {sz}",
+                                                    hit.locator,
+                                                    score_label(hit)
+                                                ),
+                                                None => format!(
+                                                    "{} · {}",
+                                                    hit.locator,
+                                                    score_label(hit)
+                                                ),
+                                            }),
                                     ),
                             ),
                     )
@@ -1363,11 +1603,10 @@ impl WorkspaceView {
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(h) = this.selected_hit() {
-                                            let ok = open_path(Path::new(&h.path));
-                                            this.set_banner(
-                                                if ok { "Opened file" } else { "xdg-open failed" },
-                                                !ok,
-                                            );
+                                            match open_existing_path(Path::new(&h.path)) {
+                                                Ok(()) => this.set_banner("Opened file", false),
+                                                Err(msg) => this.set_banner(msg, true),
+                                            }
                                             cx.notify();
                                         }
                                     }))
@@ -1382,20 +1621,16 @@ impl WorkspaceView {
                                     .bg(c(BG_ELEVATED))
                                     .border_1()
                                     .border_color(c(BORDER_STRONG))
+                                    .hover(|s| s.bg(c(BG_HOVER)))
                                     .text_size(px(12.0))
                                     .text_color(c(TEXT_SECONDARY))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(h) = this.selected_hit() {
-                                            let ok = open_parent_folder(Path::new(&h.path));
-                                            this.set_banner(
-                                                if ok {
-                                                    "Opened folder"
-                                                } else {
-                                                    "xdg-open failed"
-                                                },
-                                                !ok,
-                                            );
+                                            match open_existing_parent_folder(Path::new(&h.path)) {
+                                                Ok(()) => this.set_banner("Opened folder", false),
+                                                Err(msg) => this.set_banner(msg, true),
+                                            }
                                             cx.notify();
                                         }
                                     }))
@@ -1410,6 +1645,7 @@ impl WorkspaceView {
                                     .bg(c(BG_ELEVATED))
                                     .border_1()
                                     .border_color(c(BORDER_STRONG))
+                                    .hover(|s| s.bg(c(BG_HOVER)))
                                     .text_size(px(12.0))
                                     .text_color(c(TEXT_SECONDARY))
                                     .cursor_pointer()
@@ -1427,7 +1663,7 @@ impl WorkspaceView {
                     )
                     .child(hairline_h());
 
-                if is_previewable_image(hit) {
+                if let Some(thumb) = &self.thumb_path {
                     pane = pane.child(
                         div()
                             .w_full()
@@ -1441,7 +1677,7 @@ impl WorkspaceView {
                             .justify_center()
                             .overflow_hidden()
                             .child(
-                                img(PathBuf::from(&hit.path))
+                                img(thumb.clone())
                                     .object_fit(ObjectFit::Contain)
                                     .max_w_full()
                                     .max_h(px(292.0)),
@@ -1589,6 +1825,16 @@ impl WorkspaceView {
         } else {
             for (idx, root) in snap.daemon.watch_roots.iter().enumerate() {
                 let path_for_remove = root.path.clone();
+                let indexed_under: usize = snap
+                    .status
+                    .roots
+                    .iter()
+                    .filter(|r| {
+                        r.path == root.path || r.path.starts_with(&format!("{}/", root.path))
+                    })
+                    .map(|r| r.file_count)
+                    .sum();
+                let idx_lbl = if indexed_under == 1 { "file" } else { "files" };
                 watch_box = watch_box.child(
                     div()
                         .w_full()
@@ -1622,7 +1868,7 @@ impl WorkspaceView {
                                         .text_size(px(11.0))
                                         .text_color(c(TEXT_MUTED))
                                         .child(format!(
-                                            "pdf-pages={} · audio={}s · video={}s · prune={}",
+                                            "{indexed_under} {idx_lbl} indexed · pdf={}p · audio={}s · video={}s · prune={}",
                                             root.pdf_pages,
                                             root.audio_secs,
                                             root.video_secs,
@@ -1639,6 +1885,7 @@ impl WorkspaceView {
                                 .bg(c(BG_ELEVATED))
                                 .border_1()
                                 .border_color(c(BORDER_STRONG))
+                                .hover(|s| s.bg(c(BG_HOVER)))
                                 .text_size(px(11.5))
                                 .text_color(c(TEXT_SECONDARY))
                                 .cursor_pointer()
@@ -1652,7 +1899,15 @@ impl WorkspaceView {
         }
         page = page.child(watch_box);
 
-        // Modality breakdown table
+        // Modality breakdown table with proportional bars
+        let max_chunks = snap
+            .status
+            .chunks_by_kind
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .max(1) as f32;
         let mut table = div()
             .w_full()
             .rounded(px(5.0))
@@ -1665,6 +1920,13 @@ impl WorkspaceView {
         for (i, kind) in FileKind::ALL.into_iter().enumerate() {
             let f_cnt = snap.status.files_by_kind.get(&kind).copied().unwrap_or(0);
             let c_cnt = snap.status.chunks_by_kind.get(&kind).copied().unwrap_or(0);
+            let ratio = if c_cnt == 0 {
+                0.0
+            } else {
+                (c_cnt as f32 / max_chunks).clamp(0.03, 1.0)
+            };
+            let f_lbl = if f_cnt == 1 { "file" } else { "files" };
+            let c_lbl = if c_cnt == 1 { "chunk" } else { "chunks" };
             if i > 0 {
                 table = table.child(hairline_h());
             }
@@ -1677,8 +1939,11 @@ impl WorkspaceView {
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(px(16.0))
                     .child(
                         div()
+                            .w(px(120.0))
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -1687,15 +1952,33 @@ impl WorkspaceView {
                             .child(
                                 div()
                                     .text_size(px(12.5))
-                                    .text_color(c(TEXT_PRIMARY))
+                                    .text_color(if f_cnt > 0 {
+                                        c(TEXT_PRIMARY)
+                                    } else {
+                                        c(TEXT_MUTED)
+                                    })
                                     .child(kind.as_str()),
                             ),
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .child(progress_bar(
+                                ratio,
+                                if f_cnt > 0 { ACCENT } else { BORDER },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w(px(160.0))
+                            .flex_shrink_0()
                             .text_size(px(12.0))
-                            .text_color(c(TEXT_SECONDARY))
-                            .child(format!("{f_cnt} files · {c_cnt} chunks")),
+                            .text_color(if f_cnt > 0 {
+                                c(TEXT_SECONDARY)
+                            } else {
+                                c(TEXT_MUTED)
+                            })
+                            .child(format!("{f_cnt} {f_lbl} · {c_cnt} {c_lbl}")),
                     ),
             );
         }
@@ -1778,10 +2061,16 @@ impl WorkspaceView {
                             div()
                                 .text_size(px(12.0))
                                 .text_color(c(TEXT_MUTED))
-                                .child(format!(
-                                    "Limits: {} RPM · {} TPM · {} RPD · concurrency {}",
-                                    d.rpm_limit, d.tpm_limit, d.rpd_limit, d.concurrency
-                                )),
+                                .child({
+                                    let scan_s = d
+                                        .last_scan_at
+                                        .map(|ts| format!(" · last scan {}", format_relative_age(ts)))
+                                        .unwrap_or_default();
+                                    format!(
+                                        "Limits: {} RPM · {} TPM · {} RPD · conc {}{scan_s}",
+                                        d.rpm_limit, d.tpm_limit, d.rpd_limit, d.concurrency
+                                    )
+                                }),
                         ),
                 )
                 .child(
@@ -1947,16 +2236,26 @@ impl WorkspaceView {
                 .map(|t| t.as_secs() as i64)
                 .unwrap_or(0);
             if resume_at > now {
+                let reason = d.pause_reason.as_deref().unwrap_or("rate limit");
                 metrics = metrics.child(
                     div()
                         .text_size(px(11.5))
                         .text_color(c(STATUS_WARN))
                         .child(format!(
-                            "Paused — resumes in {}",
+                            "Resumes in {} — {reason}",
                             format_eta(resume_at - now)
                         )),
                 );
             }
+        }
+
+        if let Some(err) = d.last_error.as_deref().filter(|e| !e.trim().is_empty()) {
+            metrics = metrics.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(c(STATUS_ERR))
+                    .child(format!("Last error: {err}")),
+            );
         }
 
         page = page.child(metrics);
@@ -1987,10 +2286,23 @@ impl WorkspaceView {
             );
         } else {
             for line in &snap.log_lines {
+                let col = if line.contains("ERROR")
+                    || line.contains("failed")
+                    || line.contains("error:")
+                {
+                    STATUS_ERR
+                } else if line.contains("paused") || line.contains("WARN") || line.contains("quota")
+                {
+                    STATUS_WARN
+                } else if line.contains("indexed") || line.contains("resumed") {
+                    STATUS_OK
+                } else {
+                    TEXT_SECONDARY
+                };
                 logs = logs.child(
                     div()
                         .text_size(px(11.0))
-                        .text_color(c(TEXT_SECONDARY))
+                        .text_color(c(col))
                         .child(line.clone()),
                 );
             }
@@ -2003,7 +2315,54 @@ impl WorkspaceView {
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .child(section_heading("RECENT DAEMON LOGS (AUTO-REFRESHES EVERY 3S)"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(section_heading("RECENT DAEMON LOGS (AUTO-REFRESHES EVERY 3S)"))
+                        .child(
+                            div()
+                                .id("btn-d-follow")
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(if self.logs_follow {
+                                    c(ACCENT_DIM)
+                                } else {
+                                    c(BG_ELEVATED)
+                                })
+                                .border_1()
+                                .border_color(if self.logs_follow {
+                                    c(ACCENT)
+                                } else {
+                                    c(BORDER_STRONG)
+                                })
+                                .text_size(px(10.5))
+                                .text_color(if self.logs_follow {
+                                    c(ACCENT)
+                                } else {
+                                    c(TEXT_SECONDARY)
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.logs_follow = !this.logs_follow;
+                                    if this.logs_follow
+                                        && let Some(s) = &this.snapshot
+                                        && !s.log_lines.is_empty()
+                                    {
+                                        this.logs_scroll.scroll_to_item(s.log_lines.len() - 1);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if self.logs_follow {
+                                    "Follow: ON"
+                                } else {
+                                    "Follow: OFF"
+                                }),
+                        ),
+                )
                 .child(logs),
         );
 
@@ -2096,6 +2455,29 @@ impl WorkspaceView {
                         )
                         .child(
                             div()
+                                .id("btn-reveal-key")
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(4.0))
+                                .bg(c(BG_ELEVATED))
+                                .border_1()
+                                .border_color(c(BORDER_STRONG))
+                                .hover(|s| s.bg(c(BG_HOVER)))
+                                .text_size(px(12.0))
+                                .text_color(c(TEXT_SECONDARY))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.api_key_input.toggle_reveal();
+                                    cx.notify();
+                                }))
+                                .child(if self.api_key_input.is_masked_hidden() {
+                                    "Show"
+                                } else {
+                                    "Hide"
+                                }),
+                        )
+                        .child(
+                            div()
                                 .id("btn-save-key")
                                 .px(px(12.0))
                                 .py(px(6.0))
@@ -2179,7 +2561,72 @@ impl WorkspaceView {
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
-                .child(section_heading("RATE LIMITING & DAEMON PACING (0 = UNLIMITED)"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(section_heading("RATE LIMITING & DAEMON PACING (0 = UNLIMITED)"))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("btn-preset-free")
+                                        .px(px(9.0))
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .bg(c(BG_ELEVATED))
+                                        .border_1()
+                                        .border_color(c(BORDER_STRONG))
+                                        .hover(|s| s.bg(c(BG_HOVER)))
+                                        .text_size(px(11.0))
+                                        .text_color(c(TEXT_SECONDARY))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.rpm_input.set(DEFAULT_RPM_LIMIT.to_string());
+                                            this.tpm_input.set(DEFAULT_TPM_LIMIT.to_string());
+                                            this.rpd_input.set(DEFAULT_RPD_LIMIT.to_string());
+                                            this.settings_dirty = true;
+                                            this.set_banner(
+                                                "Loaded Free Tier defaults — click Save & Apply.",
+                                                false,
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child("Free Tier"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-preset-unlim")
+                                        .px(px(9.0))
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .bg(c(BG_ELEVATED))
+                                        .border_1()
+                                        .border_color(c(BORDER_STRONG))
+                                        .hover(|s| s.bg(c(BG_HOVER)))
+                                        .text_size(px(11.0))
+                                        .text_color(c(TEXT_SECONDARY))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.rpm_input.set("0");
+                                            this.tpm_input.set("0");
+                                            this.rpd_input.set("0");
+                                            this.settings_dirty = true;
+                                            this.set_banner(
+                                                "Loaded Unlimited (0/0/0) — click Save & Apply.",
+                                                false,
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child("Unlimited"),
+                                ),
+                        ),
+                )
                 .child(
                     div()
                         .flex()
@@ -2374,12 +2821,14 @@ fn win_btn(
         .bg(c(BG_ELEVATED))
         .border_1()
         .border_color(c(BORDER))
+        .hover(|s| s.bg(c(BG_HOVER)))
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(11.5))
         .text_color(c(TEXT_SECONDARY))
         .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| action(window, cx))
         .child(label)
         .into_any_element()

@@ -14,8 +14,7 @@ use image::{DynamicImage, GenericImageView};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::chunker::text::decode_text_bytes;
-use crate::desktop::{format_bytes, is_previewable_image_path};
+use crate::desktop::{format_bytes, is_previewable_image_path, read_line_window};
 use crate::types::{FileKind, SearchHit};
 
 const CANVAS_RGB: (u8, u8, u8) = (0x11, 0x12, 0x14);
@@ -32,7 +31,6 @@ const SYN_STRING: Color = Color::Rgb(0x82, 0xAE, 0x8E);
 const SYN_NUMBER: Color = Color::Rgb(0xD6, 0xA8, 0x68);
 const SYN_COMMENT: Color = Color::Rgb(0x67, 0x70, 0x7E);
 
-const MAX_TEXT_PREVIEW_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB
 const CONTEXT_LINES_BEFORE: usize = 6;
 const MAX_PREVIEW_LINES: usize = 160;
 const VISUAL_CACHE_CAPACITY: usize = 16;
@@ -129,74 +127,70 @@ pub fn build_text_preview(hit: &SearchHit, query: &str) -> TextPreview {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    // For text & code files, read generous surrounding context around the matched line window.
+    // For text & code files, stream a generous context window around the matched line (works even
+    // on multi-megabyte CSVs & logs without reading the whole file into memory).
     if matches!(hit.kind, FileKind::Text | FileKind::Code)
-        && let Ok(meta) = fs::metadata(&hit.path)
-        && meta.len() <= MAX_TEXT_PREVIEW_FILE_BYTES
-        && let Ok(bytes) = fs::read(&hit.path)
-        && let Some(decoded) = decode_text_bytes(&bytes)
+        && let Some((first_line_no, window_lines)) = read_line_window(
+            Path::new(&hit.path),
+            hit.line_start.unwrap_or(1),
+            CONTEXT_LINES_BEFORE,
+            MAX_PREVIEW_LINES,
+        )
     {
-        let all_lines: Vec<&str> = decoded.lines().collect();
-        if !all_lines.is_empty() {
-            let match_start = hit.line_start.unwrap_or(1).max(1);
-            let match_end = hit.line_end.unwrap_or(match_start).max(match_start);
-            let start_idx = match_start.saturating_sub(1 + CONTEXT_LINES_BEFORE);
-            let end_idx = (start_idx + MAX_PREVIEW_LINES).min(all_lines.len());
+        let match_start = hit.line_start.unwrap_or(1).max(1);
+        let match_end = hit.line_end.unwrap_or(match_start).max(match_start);
+        let mut out = Vec::with_capacity(window_lines.len());
+        let mut first_match_row: Option<usize> = None;
 
-            let mut out = Vec::with_capacity(end_idx.saturating_sub(start_idx));
-            let mut first_match_row: Option<usize> = None;
+        for (offset, raw_line) in window_lines.iter().enumerate() {
+            let line_no = first_line_no + offset;
+            let in_chunk =
+                hit.line_start.is_some() && line_no >= match_start && line_no <= match_end;
 
-            for (offset, raw_line) in all_lines[start_idx..end_idx].iter().enumerate() {
-                let line_no = start_idx + offset + 1;
-                let in_chunk = hit.line_start.is_some()
-                    && line_no >= match_start
-                    && line_no <= match_end;
-
-                if in_chunk && first_match_row.is_none() {
-                    first_match_row = Some(offset);
-                }
-
-                let expanded = raw_line.replace('\t', "    ");
-                let gutter_mark = if in_chunk {
-                    Span::styled("▎", Style::default().fg(ACCENT))
-                } else {
-                    Span::styled(" ", Style::default().fg(TEXT_MUTED))
-                };
-                let num_style = if in_chunk {
-                    Style::default().fg(ACCENT)
-                } else {
-                    Style::default().fg(TEXT_MUTED)
-                };
-                let mut spans = vec![
-                    gutter_mark,
-                    Span::styled(format!("{line_no:>4} "), num_style),
-                    Span::styled("│ ", Style::default().fg(BORDER)),
-                ];
-
-                if hit.kind == FileKind::Code {
-                    spans.extend(highlight_code_line(&expanded, &ext, &terms));
-                } else {
-                    let base = if in_chunk {
-                        Style::default().fg(TEXT_PRIMARY)
-                    } else {
-                        Style::default().fg(TEXT_SECONDARY)
-                    };
-                    spans.extend(highlight_query_terms(&expanded, base, &terms));
-                }
-                out.push(Line::from(spans));
+            if in_chunk && first_match_row.is_none() {
+                first_match_row = Some(offset);
             }
 
-            let initial_scroll = first_match_row
-                .map(|r| r.saturating_sub(2) as u16)
-                .unwrap_or(0);
-            let total_lines = out.len();
-            return TextPreview {
-                lines: out,
-                total_lines,
-                file_size,
-                initial_scroll,
+            let expanded = raw_line.replace('\t', "    ");
+            let gutter_mark = if in_chunk {
+                Span::styled("▎", Style::default().fg(ACCENT))
+            } else {
+                Span::styled(" ", Style::default().fg(TEXT_MUTED))
             };
+            let num_style = if in_chunk {
+                Style::default().fg(ACCENT)
+            } else {
+                Style::default().fg(TEXT_MUTED)
+            };
+            let mut spans = vec![
+                gutter_mark,
+                Span::styled(format!("{line_no:>4} "), num_style),
+                Span::styled("│ ", Style::default().fg(BORDER)),
+            ];
+
+            if hit.kind == FileKind::Code {
+                spans.extend(highlight_code_line(&expanded, &ext, &terms));
+            } else {
+                let base = if in_chunk {
+                    Style::default().fg(TEXT_PRIMARY)
+                } else {
+                    Style::default().fg(TEXT_SECONDARY)
+                };
+                spans.extend(highlight_query_terms(&expanded, base, &terms));
+            }
+            out.push(Line::from(spans));
         }
+
+        let initial_scroll = first_match_row
+            .map(|r| r.saturating_sub(2) as u16)
+            .unwrap_or(0);
+        let total_lines = out.len();
+        return TextPreview {
+            lines: out,
+            total_lines,
+            file_size,
+            initial_scroll,
+        };
     }
 
     // Fallback: rich formatted snippet (PDF, Doc, Audio lyrics/tags, Video subtitles, large CSV).

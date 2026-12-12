@@ -2,12 +2,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gemseek::config::resolve_api_key;
 use gemseek::db::Db;
 use gemseek::desktop::{
-    kind_filter_label, mode_label, next_kind_filter, next_mode, open_parent_folder, open_path,
-    score_label,
+    format_bytes, kind_filter_label, mode_label, next_kind_filter, next_mode, score_label,
 };
 use gemseek::gemini::GeminiClient;
 use gemseek::search::{SearchOptions, run_search, search_with_vector};
@@ -20,7 +20,8 @@ use gpui::{
 };
 
 use crate::state::{
-    AppSnapshot, MediaAttachment, launch_full_app, load_snapshot, preview_text_for_hit,
+    AppSnapshot, MediaAttachment, ensure_visual_thumbnail, launch_full_app, load_snapshot,
+    open_existing_parent_folder, open_existing_path, preview_text_for_hit,
 };
 use crate::text_input::{InputEdit, TextBuffer};
 use crate::theme::{
@@ -30,6 +31,7 @@ use crate::theme::{
 };
 
 const LAUNCHER_LIMIT: usize = 30;
+const DOUBLE_CLICK_MS: u64 = 450;
 
 pub struct LauncherView {
     db_path: PathBuf,
@@ -42,16 +44,21 @@ pub struct LauncherView {
     query: TextBuffer,
     mode: SearchMode,
     kind: Option<FileKind>,
+    broad_scores: bool,
     media: Option<MediaAttachment>,
     hits: Vec<SearchHit>,
     selected: usize,
     preview_text: String,
+    preview_file_size: Option<String>,
     preview_for: Option<(String, Option<usize>)>,
+    thumb_path: Option<PathBuf>,
+    thumb_seq: u64,
     searching: bool,
     search_seq: u64,
     semantic_key: Option<String>,
     notice: Option<String>,
     snapshot: Option<AppSnapshot>,
+    last_row_click: Option<(usize, Instant)>,
 }
 
 impl LauncherView {
@@ -86,16 +93,21 @@ impl LauncherView {
             query: TextBuffer::default(),
             mode: SearchMode::Hybrid,
             kind: None,
+            broad_scores: false,
             media: None,
             hits: Vec::new(),
             selected: 0,
             preview_text: String::new(),
+            preview_file_size: None,
             preview_for: None,
+            thumb_path: None,
+            thumb_seq: 0,
             searching: false,
             search_seq: 0,
             semantic_key: None,
             notice: None,
             snapshot,
+            last_row_click: None,
         }
     }
 
@@ -106,10 +118,11 @@ impl LauncherView {
             .map(|m| m.path().to_string_lossy().into_owned())
             .unwrap_or_default();
         format!(
-            "{}\u{1}{}\u{1}{}\u{1}{media_s}",
+            "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{media_s}",
             self.query.as_str().trim(),
             self.mode,
-            kind_filter_label(self.kind)
+            kind_filter_label(self.kind),
+            self.broad_scores
         )
     }
 
@@ -117,7 +130,7 @@ impl LauncherView {
         self.hits.get(self.selected)
     }
 
-    fn refresh_preview(&mut self) {
+    fn refresh_preview(&mut self, cx: &mut Context<Self>) {
         let want = self
             .selected_hit()
             .map(|h| (h.path.clone(), h.line_start));
@@ -128,7 +141,39 @@ impl LauncherView {
             .selected_hit()
             .map(preview_text_for_hit)
             .unwrap_or_default();
+        self.preview_file_size = self
+            .selected_hit()
+            .and_then(|h| std::fs::metadata(&h.path).ok())
+            .map(|m| format_bytes(m.len()));
         self.preview_for = want;
+
+        // Immediately display direct image files; generate PDF/video thumbnails off-thread.
+        self.thumb_seq = self.thumb_seq.wrapping_add(1);
+        let seq = self.thumb_seq;
+        let Some(hit) = self.selected_hit().cloned() else {
+            self.thumb_path = None;
+            return;
+        };
+        if is_previewable_image(&hit) {
+            self.thumb_path = Some(PathBuf::from(&hit.path));
+            return;
+        }
+        self.thumb_path = None;
+        if matches!(hit.kind, FileKind::Pdf | FileKind::Video) {
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { ensure_visual_thumbnail(&hit) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.thumb_seq == seq {
+                        this.thumb_path = res;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -141,7 +186,7 @@ impl LauncherView {
         if next != self.selected {
             self.selected = next;
             self.scroll_handle.scroll_to_item(self.selected);
-            self.refresh_preview();
+            self.refresh_preview(cx);
             cx.notify();
         }
     }
@@ -169,7 +214,7 @@ impl LauncherView {
             exts: Vec::new(),
             limit: LAUNCHER_LIMIT,
             chunks: false,
-            min_score: None,
+            min_score: if self.broad_scores { Some(0.0) } else { None },
         }
     }
 
@@ -183,7 +228,7 @@ impl LauncherView {
         if q.is_empty() {
             self.hits.clear();
             self.selected = 0;
-            self.refresh_preview();
+            self.refresh_preview(cx);
             cx.notify();
             return;
         }
@@ -224,7 +269,7 @@ impl LauncherView {
                     Ok(hits) => {
                         this.hits = hits;
                         this.selected = 0;
-                        this.refresh_preview();
+                        this.refresh_preview(cx);
                     }
                     Err(e) => {
                         this.notice = Some(e);
@@ -292,9 +337,11 @@ impl LauncherView {
                         this.selected = 0;
                         this.semantic_key = Some(key);
                         if this.hits.is_empty() {
-                            this.notice = Some("No semantic matches above noise threshold.".into());
+                            this.notice = Some(
+                                "No semantic matches above noise threshold (Ctrl+B for all).".into(),
+                            );
                         }
-                        this.refresh_preview();
+                        this.refresh_preview(cx);
                     }
                     Err(e) => {
                         this.notice = Some(e);
@@ -335,22 +382,24 @@ impl LauncherView {
 
     fn open_selected_and_quit(&mut self, cx: &mut Context<Self>) {
         if let Some(hit) = self.selected_hit() {
-            if open_path(Path::new(&hit.path)) {
-                cx.quit();
-            } else {
-                self.notice = Some("xdg-open failed".into());
-                cx.notify();
+            match open_existing_path(Path::new(&hit.path)) {
+                Ok(()) => cx.quit(),
+                Err(msg) => {
+                    self.notice = Some(msg.into());
+                    cx.notify();
+                }
             }
         }
     }
 
     fn open_selected_folder_and_quit(&mut self, cx: &mut Context<Self>) {
         if let Some(hit) = self.selected_hit() {
-            if open_parent_folder(Path::new(&hit.path)) {
-                cx.quit();
-            } else {
-                self.notice = Some("xdg-open failed".into());
-                cx.notify();
+            match open_existing_parent_folder(Path::new(&hit.path)) {
+                Ok(()) => cx.quit(),
+                Err(msg) => {
+                    self.notice = Some(msg.into());
+                    cx.notify();
+                }
             }
         }
     }
@@ -419,6 +468,17 @@ impl LauncherView {
                     self.mode = next_mode(self.mode);
                     self.semantic_key = None;
                     self.trigger_local_search(cx);
+                    return;
+                }
+                "b" => {
+                    self.broad_scores = !self.broad_scores;
+                    self.semantic_key = None;
+                    self.notice = Some(if self.broad_scores {
+                        "Score filter: All Scores (min-score 0)".into()
+                    } else {
+                        "Score filter: Smart".into()
+                    });
+                    cx.notify();
                     return;
                 }
                 "f" => {
@@ -504,6 +564,7 @@ impl LauncherView {
                     .text_color(c(ACCENT))
                     .cursor_pointer()
                     .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.media = None;
                         this.semantic_key = None;
@@ -521,6 +582,27 @@ impl LauncherView {
                     .flex_shrink_0()
                     .child("searching…"),
             );
+        } else if !self.query.is_empty() || self.media.is_some() {
+            bar = bar.child(
+                div()
+                    .id("launcher-search-btn")
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .bg(c(ACCENT_DIM))
+                    .border_1()
+                    .border_color(c(ACCENT))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(ACCENT))
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.trigger_semantic_search(cx);
+                    }))
+                    .child("Search ↵"),
+            );
         }
 
         bar = bar
@@ -537,7 +619,9 @@ impl LauncherView {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(c(TEXT_SECONDARY))
                     .cursor_pointer()
+                    .hover(|s| s.bg(c(BG_HOVER)))
                     .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.mode = next_mode(this.mode);
                         this.semantic_key = None;
@@ -570,7 +654,9 @@ impl LauncherView {
                         c(TEXT_SECONDARY)
                     })
                     .cursor_pointer()
+                    .hover(|s| s.bg(if self.kind.is_some() { c(ACCENT_DIM) } else { c(BG_HOVER) }))
                     .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.kind = next_kind_filter(this.kind, true);
                         this.semantic_key = None;
@@ -643,16 +729,29 @@ impl LauncherView {
                     .bg(if is_sel { c(BG_SELECTED) } else { c(BG_CANVAS) })
                     .border_l_2()
                     .border_color(if is_sel { c(ACCENT) } else { c(BG_CANVAS) })
+                    .hover(move |s| {
+                        if is_sel {
+                            s.bg(c(BG_SELECTED))
+                        } else {
+                            s.bg(c(BG_HOVER))
+                        }
+                    })
                     .cursor_pointer()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.selected == idx {
+                        let now = Instant::now();
+                        let is_double = this.last_row_click.is_some_and(|(prev, at)| {
+                            prev == idx && at.elapsed() <= Duration::from_millis(DOUBLE_CLICK_MS)
+                        });
+                        this.selected = idx;
+                        this.last_row_click = Some((idx, now));
+                        this.refresh_preview(cx);
+                        if is_double {
+                            this.last_row_click = None;
                             this.open_selected_and_quit(cx);
                         } else {
-                            this.selected = idx;
-                            this.refresh_preview();
                             cx.notify();
                         }
                     }))
@@ -768,13 +867,18 @@ impl LauncherView {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(c(TEXT_SECONDARY))
-                                    .child(format!("{} · {}", hit.locator, score_label(hit))),
+                                    .child(match &self.preview_file_size {
+                                        Some(sz) => {
+                                            format!("{} · {} · {sz}", hit.locator, score_label(hit))
+                                        }
+                                        None => format!("{} · {}", hit.locator, score_label(hit)),
+                                    }),
                             ),
                     ),
             )
             .child(hairline_h());
 
-        if is_previewable_image(hit) {
+        if let Some(thumb) = &self.thumb_path {
             pane = pane.child(
                 div()
                     .w_full()
@@ -788,7 +892,7 @@ impl LauncherView {
                     .justify_center()
                     .overflow_hidden()
                     .child(
-                        img(PathBuf::from(&hit.path))
+                        img(thumb.clone())
                             .object_fit(ObjectFit::Contain)
                             .max_w_full()
                             .max_h(px(196.0)),
@@ -879,10 +983,11 @@ impl LauncherView {
                 } else {
                     "stopped"
                 };
+                let files_lbl = if files == 1 { "file" } else { "files" };
                 (
                     col,
                     format!(
-                        "{st} · {}/{} RPD · {files} files",
+                        "{st} · {}/{} RPD · {files} {files_lbl}",
                         snap.daemon.daily_calls_count, snap.daemon.rpd_limit
                     ),
                 )
@@ -990,9 +1095,4 @@ pub fn is_previewable_image(hit: &SearchHit) -> bool {
         ext.as_str(),
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff" | "tif" | "ico" | "svg"
     )
-}
-
-#[allow(dead_code)]
-fn _hover_color() -> u32 {
-    BG_HOVER
 }
